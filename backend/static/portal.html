@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Media Hub Lite · 个人资源下载中心</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2318181b'/%3E%3Cpath d='M32 16v22l-9-9m9 9l9-9M18 46h28' stroke='%2338bdf8' stroke-width='4.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--sf:#fff;--hv:#fafafa;--bd:#e4e6eb;--bds:#cfd4dc;--tx:#14171a;--mu:#5b6472;--ac:#0284c7;--ab:rgba(2,132,199,.1);--a2:#d97706;--a2b:rgba(217,119,6,.1);--ok:#15803d;--er:#b91c1c;--sh:0 6px 20px rgba(15,23,42,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0e12;--sf:#141820;--hv:#191f2a;--bd:#232a36;--bds:#323c4e;--tx:#f1f5f9;--mu:#94a3b8;--ac:#38bdf8;--ab:rgba(56,189,248,.14);--a2:#fbbf24;--a2b:rgba(251,191,36,.14);--ok:#4ade80;--er:#f87171;--sh:0 10px 28px rgba(0,0,0,.35)}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;padding:24px 16px;background:var(--bg);color:var(--tx);line-height:1.6;font-family:system-ui,-apple-system,"PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center}
+main{width:100%;max-width:780px}
+header{margin-bottom:20px;display:flex;flex-direction:column;gap:6px}
+.br,.pl,.ch,.cf{display:flex;align-items:center}.br{gap:10px}
+.ic,.bg{width:40px;height:40px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.ic,.bg.m{background:var(--ab);color:var(--ac)}.bg.t{background:var(--a2b);color:var(--a2)}
+h1{font-size:clamp(1.25rem,2.6vw,1.6rem);font-weight:700}
+.sub,.c p{color:var(--mu);font-size:.91rem}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.pl{gap:6px;padding:5px 11px;border-radius:999px;background:var(--sf);border:1px solid var(--bd);font-size:.82rem;color:var(--mu)}
+.pl strong{color:var(--tx);font-weight:600}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}.dot.ok{background:var(--ok)}.dot.err{background:var(--er)}
+.g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+@media(max-width:640px){.g{grid-template-columns:1fr}}
+.c{display:flex;flex-direction:column;gap:11px;padding:20px;background:var(--sf);border:1px solid var(--bd);border-radius:15px;box-shadow:var(--sh);text-decoration:none;color:inherit;transition:.15s}
+.c:hover,.c:focus-visible{transform:translateY(-2px);border-color:var(--bds);background:var(--hv);outline:none}
+.ch,.cf{justify-content:space-between;gap:10px}
+.pt{font:500 .78rem ui-monospace,Consolas,monospace;padding:2px 9px;border-radius:999px;border:1px solid var(--bd);color:var(--mu)}
+.c h2{font-size:1.08rem;font-weight:650}.c p{flex:1}
+.cf{padding-top:10px;border-top:1px solid var(--bd);font-size:.85rem;font-weight:600;color:var(--ac)}
+.c.t .cf{color:var(--a2)}
+footer{margin-top:20px;text-align:center;font-size:.78rem;color:var(--mu)}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="br">
+    <div class="ic" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12l-4.5-4.5M12 15l4.5-4.5M4 19h16"/></svg></div>
+    <h1>个人资源下载中心 · Media Hub Lite</h1>
+  </div>
+  <p class="sub">轻量化自托管媒体与电子书下载入口，无广告无追踪。</p>
+</header>
+<section class="bar" aria-label="系统状态">
+  <div class="pl"><span class="dot" id="d"></span><span>服务</span><strong id="s">检测中…</strong></div>
+  <div class="pl"><span>磁盘剩余</span><strong id="k">--</strong></div>
+  <div class="pl"><span>yt-dlp</span><strong id="y">--</strong></div>
+  <div class="pl"><span>Cookie</span><strong id="c">--</strong></div>
+</section>
+<section class="g" aria-label="可用服务">
+  <a class="c" href="/media/">
+    <div class="ch"><div class="bg m" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 4 20 12 6 20 6 4"/></svg></div><span class="pt">/media/</span></div>
+    <h2>全平台视频 / 音频下载</h2>
+    <p>B 站无水印、YouTube、X、Instagram、TikTok/抖音、小红书及 1000+ 站点。</p>
+    <div class="cf"><span>进入下载面板</span><span>→</span></div>
+  </a>
+  <a class="c t" href="/tomato/">
+    <div class="ch"><div class="bg t" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div><span class="pt">/tomato/</span></div>
+    <h2>番茄小说下载</h2>
+    <p>轻量 EPUB 小说检索与打包下载（独立密码登录）。</p>
+    <div class="cf"><span>进入小说下载</span><span>→</span></div>
+  </a>
+</section>
+<footer>Media Hub Lite · 仅限个人自用</footer>
+</main>
+<script>
+(() => {
+  const $ = (i) => document.getElementById(i);
+  const d = $("d"), s = $("s"), k = $("k"), y = $("y"), c = $("c");
+  const dk = (x) => typeof x?.free_mb === "number" && Number.isFinite(x.free_mb)
+    ? (x.free_mb >= 1024 ? (x.free_mb / 1024).toFixed(1) + " GB" : Math.round(x.free_mb) + " MB")
+    : (x?.disk_free_human || "--");
+  const ck = (x) => { const v = x?.cookies_configured ?? x?.has_cookies ?? x?.cookies?.configured; return v === true ? "已配置" : v === false ? "未配置" : "--"; };
+  fetch("/media/api/status", { headers: { Accept: "application/json" }, cache: "no-store" })
+    .then((r) => { if (!r.ok) throw 0; return r.json(); })
+    .then((x) => { d.className = "dot ok"; s.textContent = "在线"; k.textContent = dk(x); y.textContent = String(x.ytdlp_version || "未知"); c.textContent = ck(x); })
+    .catch(() => { d.className = "dot err"; s.textContent = "后端离线"; k.textContent = "无法获取"; y.textContent = c.textContent = "--"; });
+})();
+</script>
+</body>
+</html>

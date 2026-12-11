@@ -1,0 +1,487 @@
+"""Comprehensive offline stdlib unittest suite for media-hub-lite."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import importlib
+import inspect
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BACKEND_DIR = REPO_ROOT / "backend"
+
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _import_backend_module(name: str):
+    """Import a backend module either as `name` or `backend.<name>`."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError:
+        return importlib.import_module(f"backend.{name}")
+
+
+class TestAdapters(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not (BACKEND_DIR / "adapters.py").is_file():
+            raise unittest.SkipTest("backend/adapters.py not present yet")
+        cls.adapters = _import_backend_module("adapters")
+
+    def test_extract_url_from_share_texts_and_plain_url(self) -> None:
+        cases = [
+            (
+                "3.89 复制打开抖音，看看【测试视频】 https://v.douyin.com/iRNBho6u/ 09/12",
+                "https://v.douyin.com/iRNBho6u/",
+            ),
+            (
+                "分享一篇笔记 http://xhslink.com/a/AbCdEf123456 复制后打开【小红书】查看！",
+                "http://xhslink.com/a/AbCdEf123456",
+            ),
+            (
+                "【超清无水印测试】 https://b23.tv/BV1xx411c7mD",
+                "https://b23.tv/BV1xx411c7mD",
+            ),
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                extracted = self.adapters.extract_url(raw)
+                self.assertEqual(extracted, expected)
+
+    def test_validate_url_accepts_public_and_rejects_ssrf(self) -> None:
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host in ("localhost", "127.0.0.1"):
+                ip = "127.0.0.1"
+            elif host == "169.254.169.254":
+                ip = "169.254.169.254"
+            elif host == "10.0.0.1":
+                ip = "10.0.0.1"
+            else:
+                ip = "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            for valid_url in (
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            ):
+                with self.subTest(valid_url=valid_url):
+                    res = self.adapters.validate_url(valid_url)
+                    if isinstance(res, tuple):
+                        self.assertTrue(res[0], f"Expected valid URL to pass: {valid_url}")
+                    elif res is not None:
+                        self.assertTrue(res, f"Expected valid URL to pass: {valid_url}")
+
+            ssrf_urls = [
+                "http://127.0.0.1",
+                "http://169.254.169.254",
+                "http://localhost",
+                "file:///etc/passwd",
+                "http://10.0.0.1",
+            ]
+            for bad_url in ssrf_urls:
+                with self.subTest(bad_url=bad_url):
+                    rejected = False
+                    try:
+                        res = self.adapters.validate_url(bad_url)
+                        if res is False or (isinstance(res, tuple) and not res[0]):
+                            rejected = True
+                    except Exception:
+                        rejected = True
+                    self.assertTrue(rejected, f"Expected SSRF/invalid URL to be rejected: {bad_url}")
+
+    def test_detect_platform_all_eight_categories(self) -> None:
+        cases = [
+            ("https://www.bilibili.com/video/BV1xx411c7mD", ("bili", "b站")),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", ("youtube", "yt")),
+            ("https://x.com/example/status/1234567890", ("twitter", "x")),
+            ("https://www.instagram.com/reel/CxExample123/", ("instagram", "ig")),
+            ("https://www.tiktok.com/@creator/video/1234567890", ("tiktok",)),
+            ("https://v.douyin.com/iRNBho6u/", ("douyin", "抖音")),
+            ("https://www.xiaohongshu.com/explore/65abc123", ("xiaohongshu", "xhs", "小红书")),
+            ("https://vimeo.com/123456789", ("generic", "other", "universal", "通用", "web")),
+        ]
+        seen_results = set()
+        for url, keywords in cases:
+            with self.subTest(url=url):
+                raw = self.adapters.detect_platform(url)
+                if isinstance(raw, dict):
+                    text = " ".join(str(v) for v in raw.values()).lower()
+                    key = str(raw.get("id") or raw.get("name") or raw.get("platform") or text).lower()
+                elif isinstance(raw, (list, tuple)):
+                    text = " ".join(str(v) for v in raw).lower()
+                    key = str(raw[0]).lower()
+                else:
+                    text = str(raw).lower()
+                    key = text
+                self.assertTrue(
+                    any(kw in text for kw in keywords),
+                    f"Unexpected platform {raw!r} for {url}",
+                )
+                seen_results.add(key)
+        self.assertEqual(len(seen_results), 8, "Expected 8 distinct platform categories")
+
+    def _call_build_args(
+        self,
+        url: str,
+        quality: str,
+        output_tmpl: str,
+        cookie_file: Path | None,
+        max_filesize_mb: int = 2048,
+    ) -> list[str]:
+        fn = self.adapters.build_ytdlp_args
+        sig = inspect.signature(fn)
+        kwargs = {}
+        for name in sig.parameters:
+            lname = name.lower()
+            if lname in ("url", "target_url"):
+                kwargs[name] = url
+            elif "quality" in lname or lname in ("preset", "fmt", "format"):
+                kwargs[name] = quality
+            elif "filesize" in lname or "max_size" in lname:
+                kwargs[name] = max_filesize_mb
+            elif "cookie" in lname:
+                kwargs[name] = str(cookie_file) if cookie_file else None
+            elif "out" in lname or "template" in lname or "dir" in lname or "path" in lname:
+                kwargs[name] = output_tmpl
+        return list(fn(**kwargs))
+
+    def test_build_ytdlp_args_qualities_flags_and_cookies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_tmpl = str(Path(tmpdir) / "%(title)s.%(ext)s")
+            cookie_path = Path(tmpdir) / "cookies.txt"
+            cookie_path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            url = "https://www.bilibili.com/video/BV1xx411c7mD"
+
+            for quality in ("best", "1080p", "720p", "audio"):
+                with self.subTest(quality=quality):
+                    args_no_cookie = self._call_build_args(url, quality, out_tmpl, None)
+                    joined = " ".join(args_no_cookie)
+                    self.assertIn("--no-exec", args_no_cookie)
+                    self.assertIn("--no-playlist", args_no_cookie)
+                    self.assertNotIn("--cookies", args_no_cookie)
+
+                    if quality == "1080p":
+                        self.assertIn("1080", joined)
+                    elif quality == "720p":
+                        self.assertIn("720", joined)
+                    elif quality == "audio":
+                        self.assertTrue(
+                            ("-x" in args_no_cookie or "--extract-audio" in args_no_cookie)
+                            and "mp3" in joined.lower(),
+                            f"Expected MP3 audio extraction flags in {args_no_cookie}",
+                        )
+
+                    args_with_cookie = self._call_build_args(url, quality, out_tmpl, cookie_path)
+                    self.assertIn("--cookies", args_with_cookie)
+                    self.assertIn(str(cookie_path), args_with_cookie)
+
+    def test_build_ytdlp_opts_acceleration(self) -> None:
+        if not hasattr(self.adapters, "build_ytdlp_opts"):
+            self.skipTest("adapters.build_ytdlp_opts not present")
+        fn = self.adapters.build_ytdlp_opts
+        sig = inspect.signature(fn)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_tmpl = str(Path(tmpdir) / "%(title)s.%(ext)s")
+            kwargs = {}
+            for name in sig.parameters:
+                lname = name.lower()
+                if lname in ("url", "target_url"):
+                    kwargs[name] = "https://www.bilibili.com/video/BV1xx411c7mD"
+                elif "quality" in lname or lname in ("preset", "fmt", "format"):
+                    kwargs[name] = "best"
+                elif "filesize" in lname or "max_size" in lname:
+                    kwargs[name] = 2048
+                elif "cookie" in lname:
+                    kwargs[name] = None
+                elif "out" in lname or "template" in lname or "dir" in lname or "path" in lname:
+                    kwargs[name] = out_tmpl
+            opts = fn(**kwargs)
+            self.assertIsInstance(opts, dict)
+            self.assertGreaterEqual(opts.get("concurrent_fragment_downloads", 0), 4)
+            self.assertIs(opts.get("noplaylist"), True)
+
+    def test_classify_error_drm_412_and_youtube_bot(self) -> None:
+        fn = self.adapters.classify_error
+        sig = inspect.signature(fn)
+        needs_platform = len(sig.parameters) >= 2
+
+        drm_msg = str(
+            fn("ERROR: This video is DRM protected and cannot be downloaded", "generic")
+            if needs_platform
+            else fn("ERROR: This video is DRM protected and cannot be downloaded")
+        )
+        err412_msg = str(
+            fn("ERROR: unable to download video data: HTTP Error 412: Precondition Failed", "bilibili")
+            if needs_platform
+            else fn("ERROR: unable to download video data: HTTP Error 412: Precondition Failed")
+        )
+        bot_msg = str(
+            fn("ERROR: [youtube] Sign in to confirm you're not a bot", "youtube")
+            if needs_platform
+            else fn("ERROR: [youtube] Sign in to confirm you're not a bot")
+        )
+
+        self.assertTrue(drm_msg.strip())
+        self.assertTrue(err412_msg.strip())
+        self.assertTrue(bot_msg.strip())
+        self.assertEqual(
+            len({drm_msg, err412_msg, bot_msg}),
+            3,
+            "Expected distinct classifications for DRM, 412, and bot check",
+        )
+
+
+class TestAppHTTP(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not (BACKEND_DIR / "app.py").is_file():
+            raise unittest.SkipTest("backend/app.py not present yet")
+
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        tmp_path = Path(cls._tmpdir.name)
+        cls.data_dir = tmp_path / "data"
+        cls.data_dir.mkdir(parents=True, exist_ok=True)
+        cls.cookie_file = cls.data_dir / "cookies.txt"
+
+        cls._old_env = {
+            k: os.environ.get(k)
+            for k in ("DATA_DIR", "COOKIE_FILE", "MEDIA_DATA_DIR", "MEDIA_COOKIE_FILE", "DOWNLOAD_DIR")
+        }
+        os.environ["DATA_DIR"] = str(cls.data_dir)
+        os.environ["COOKIE_FILE"] = str(cls.cookie_file)
+        os.environ["MEDIA_DATA_DIR"] = str(cls.data_dir)
+        os.environ["MEDIA_COOKIE_FILE"] = str(cls.cookie_file)
+        os.environ["DOWNLOAD_DIR"] = str(cls.data_dir / "downloads")
+
+        cls.app = _import_backend_module("app")
+        cls.app = importlib.reload(cls.app)
+
+        cls.server = cls._start_server(cls.app)
+        host, port = cls.server.server_address[:2]
+        cls.base_url = f"http://{host}:{port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def _start_server(cls, app_mod):
+        if hasattr(app_mod, "create_server") and callable(app_mod.create_server):
+            sig = inspect.signature(app_mod.create_server)
+            if "host" in sig.parameters and "port" in sig.parameters:
+                return app_mod.create_server(host="127.0.0.1", port=0)
+            if len(sig.parameters) == 1:
+                return app_mod.create_server(("127.0.0.1", 0))
+            return app_mod.create_server()
+
+        handler_cls = None
+        for _, obj in inspect.getmembers(app_mod, inspect.isclass):
+            if issubclass(obj, http.server.BaseHTTPRequestHandler) and obj is not http.server.BaseHTTPRequestHandler:
+                handler_cls = obj
+                break
+        if handler_cls is None:
+            raise RuntimeError("Could not locate BaseHTTPRequestHandler subclass in backend/app.py")
+        return http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "server"):
+            cls.server.shutdown()
+            cls.server.server_close()
+        if hasattr(cls, "_tmpdir"):
+            cls._tmpdir.cleanup()
+        if hasattr(cls, "_old_env"):
+            for k, v in cls._old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _request(self, method: str, path: str, body: dict | None = None):
+        data = None
+        headers = {}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers), err.read().decode("utf-8", errors="replace")
+
+    def test_portal_and_media_html_routes(self) -> None:
+        status, headers, body = self._request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", "").lower())
+        self.assertIn("Media Hub Lite", body)
+
+        status, headers, body = self._request("GET", "/media/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", "").lower())
+        self.assertIn("./api/", body)
+
+    def test_media_without_trailing_slash_redirects_302(self) -> None:
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/media")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 302)
+            self.assertEqual(resp.getheader("Location"), "/media/")
+        finally:
+            conn.close()
+
+    def test_healthz_and_status_json(self) -> None:
+        status, _, body = self._request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(json.loads(body), dict)
+
+        status, _, body = self._request("GET", "/media/api/status")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(json.loads(body), dict)
+
+    def test_cookie_lifecycle_and_permissions(self) -> None:
+        secret = "unit_test_sessdata_secret_987654321"
+        status, _, _ = self._request(
+            "POST",
+            "/media/api/cookies",
+            {"mode": "sessdata", "sessdata": secret, "content": secret},
+        )
+        self.assertEqual(status, 200)
+
+        cookie_candidates = [self.cookie_file] + list(self.data_dir.rglob("*cookie*"))
+        existing = [p for p in cookie_candidates if p.is_file()]
+        self.assertTrue(existing, "Expected cookie file to be created on disk")
+        mode = stat.S_IMODE(existing[0].stat().st_mode)
+        self.assertEqual(mode, 0o600, f"Expected 0600 permissions on cookie file, got {oct(mode)}")
+
+        status, _, body = self._request("GET", "/media/api/cookies")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload.get("configured"), f"Expected configured=true, got {payload}")
+        self.assertNotIn(secret, body, "Cookie secret must never be echoed back by GET /media/api/cookies")
+
+        status, _, _ = self._request("DELETE", "/media/api/cookies")
+        self.assertEqual(status, 200)
+        self.assertFalse(existing[0].exists(), "Expected cookie file to be deleted")
+
+        status, _, body = self._request("GET", "/media/api/cookies")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertFalse(payload.get("configured"), f"Expected configured=false after delete, got {payload}")
+
+    def test_probe_rejects_ssrf_with_400(self) -> None:
+        for bad_url in ("http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data/"):
+            with self.subTest(bad_url=bad_url):
+                status, _, _ = self._request("POST", "/media/api/probe", {"url": bad_url})
+                self.assertEqual(status, 400)
+
+    def test_sse_headers_no_buffering(self) -> None:
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/media/api/events")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", (resp.getheader("Content-Type") or "").lower())
+            self.assertIn("no-cache", (resp.getheader("Cache-Control") or "").lower())
+            self.assertEqual((resp.getheader("X-Accel-Buffering") or "").lower(), "no")
+        finally:
+            conn.close()
+
+    def test_static_etag_304_fast_path(self) -> None:
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            etag = resp.getheader("ETag")
+            self.assertTrue(etag, "Expected ETag header on GET /")
+
+            conn.request("GET", "/", headers={"If-None-Match": etag})
+            resp2 = conn.getresponse()
+            resp2.read()
+            self.assertEqual(resp2.status, 304)
+        finally:
+            conn.close()
+
+    def test_probe_cache_hit(self) -> None:
+        calls = 0
+        sample_json = json.dumps(
+            {"title": "Cached Video", "uploader": "Tester", "duration": 42, "formats": []}
+        )
+
+        def fake_runner(_cmd, _timeout):
+            nonlocal calls
+            calls += 1
+            return (0, sample_json, "")
+
+        url = "https://www.bilibili.com/video/BV1cachehit01"
+        app_state = self.server.app_state
+        with mock.patch.object(app_state, "_probe_runner", side_effect=fake_runner):
+            first = app_state.probe_url(url)
+            second = app_state.probe_url(url)
+
+        self.assertEqual(calls, 1, f"Expected probe runner called once on cache hit, got {calls}")
+        self.assertEqual(first.get("title"), "Cached Video")
+        self.assertEqual(second.get("title"), "Cached Video")
+
+
+class TestRepoHygiene(unittest.TestCase):
+    def test_frontend_sse_and_disk_free_mb_contracts(self) -> None:
+        media_html = (BACKEND_DIR / "static" / "media.html").read_text(encoding="utf-8")
+        portal_html = (BACKEND_DIR / "static" / "portal.html").read_text(encoding="utf-8")
+        self.assertIn("task_update", media_html, "media.html must register SSE listener for task_update")
+        self.assertIn("free_mb", media_html, "media.html must read free_mb from /media/api/status")
+        self.assertIn("free_mb", portal_html, "portal.html must read free_mb from /media/api/status")
+
+    def test_deploy_sh_syntax(self) -> None:
+        deploy_sh = REPO_ROOT / "deploy.sh"
+        if not deploy_sh.is_file():
+            self.skipTest("deploy.sh not present yet")
+        res = subprocess.run(["bash", "-n", str(deploy_sh)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"bash -n deploy.sh failed:\n{res.stderr}")
+
+    def test_audit_check_repo_when_complete(self) -> None:
+        audit_script = REPO_ROOT / "audit" / "check_repo.py"
+        required_siblings = [
+            "docker-compose.yml",
+            "Caddyfile",
+            ".env.example",
+            "deploy.sh",
+            "backend/Dockerfile",
+            "backend/app.py",
+            "backend/adapters.py",
+        ]
+        missing = [rel for rel in required_siblings if not (REPO_ROOT / rel).is_file()]
+        if missing:
+            self.skipTest(f"Sibling files not present yet: {', '.join(missing)}")
+        res = subprocess.run([sys.executable, str(audit_script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"audit/check_repo.py failed:\n{res.stdout}\n{res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

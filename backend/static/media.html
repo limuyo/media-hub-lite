@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>全平台视频 / 音频下载 · Media Hub Lite</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2318181b'/%3E%3Cpolygon points='24,18 48,32 24,46' fill='%2338bdf8'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--sf:#fff;--s2:#f1f3f6;--bd:#e4e6eb;--bds:#cbd2dc;--tx:#14171a;--mu:#5b6472;--ac:#0284c7;--ach:#0369a1;--ab:rgba(2,132,199,.12);--ok:#15803d;--okb:rgba(21,128,61,.12);--er:#b91c1c;--erb:rgba(185,28,28,.12);--sh:0 6px 20px rgba(15,23,42,.05)}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0e12;--sf:#141820;--s2:#1b212c;--bd:#242b38;--bds:#364054;--tx:#f1f5f9;--mu:#94a3b8;--ac:#38bdf8;--ach:#0ea5e9;--ab:rgba(56,189,248,.14);--ok:#4ade80;--okb:rgba(74,222,128,.14);--er:#f87171;--erb:rgba(248,113,113,.15);--sh:0 10px 28px rgba(0,0,0,.35)}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;padding:18px 14px 40px;background:var(--bg);color:var(--tx);line-height:1.55;font-family:system-ui,-apple-system,"PingFang SC",sans-serif}
+.w{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.top,.cd,details.ck{background:var(--sf);border:1px solid var(--bd);border-radius:14px;box-shadow:var(--sh)}
+.top,.sh,.ct,.ca{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.top{padding:12px 16px}.nl,.ps,.bs,.tbs,.tb,.pm{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bk{padding:5px 10px;border-radius:9px;background:var(--s2);border:1px solid var(--bd);color:var(--tx);text-decoration:none;font-size:.85rem;font-weight:500}
+.bk:hover{border-color:var(--bds)}.nt{font-size:1.05rem;font-weight:700}
+.pl{padding:3px 10px;border-radius:999px;background:var(--s2);border:1px solid var(--bd);font-size:.79rem;color:var(--mu)}.pl strong{color:var(--tx);font-weight:600}
+.cd{padding:18px}.sh{margin-bottom:10px}.st{font-size:.96rem;font-weight:650}.ht{font-size:.8rem;color:var(--mu)}
+textarea,input,select{width:100%;font:inherit;font-size:.92rem;color:var(--tx);background:var(--s2);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;outline:none}
+textarea:focus,input:focus,select:focus{border-color:var(--ac)}textarea{resize:vertical;min-height:64px}
+.ct{margin-top:10px}.qw{flex:1 1 170px;min-width:145px}
+button,.bl{font:inherit;font-size:.87rem;font-weight:600;padding:9px 14px;border-radius:10px;border:1px solid var(--bd);background:var(--s2);color:var(--tx);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+button:hover:not(:disabled),.bl:hover{border-color:var(--bds)}button:disabled{opacity:.55;cursor:not-allowed}
+.bp{background:var(--ac);border-color:var(--ac);color:#fff}.bp:hover:not(:disabled){background:var(--ach);border-color:var(--ach)}
+.bd{color:var(--er);border-color:transparent;background:var(--erb)}.bd:hover:not(:disabled){border-color:var(--er)}
+.sm{padding:5px 10px;font-size:.8rem;border-radius:8px}
+.fb{margin-top:10px;padding:9px 12px;border-radius:10px;font-size:.85rem;display:none}.fb.s{display:block}.fb.ok{background:var(--okb);color:var(--ok)}.fb.er{background:var(--erb);color:var(--er)}
+.pc,.ti{padding:13px 15px;border-radius:12px;background:var(--s2);border:1px solid var(--bd);display:flex;flex-direction:column;gap:8px}
+.pc{margin-top:12px;display:none}.pc.s{display:flex}.pm{font-size:.8rem;color:var(--mu)}.pt,.tt{font-size:.94rem;font-weight:600;word-break:break-word}
+.bg{padding:2px 8px;border-radius:6px;font-size:.74rem;font-weight:600;background:var(--ab);color:var(--ac)}
+.bg.queued{background:var(--s2);color:var(--mu);border:1px solid var(--bd)}.bg.done{background:var(--okb);color:var(--ok)}.bg.error{background:var(--erb);color:var(--er)}
+.tl{display:flex;flex-direction:column;gap:10px}.em{text-align:center;padding:22px 10px;color:var(--mu);font-size:.88rem}
+.tp{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.tf{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}.ta{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.pw{display:flex;align-items:center;gap:9px}.tk{flex:1;height:7px;border-radius:999px;background:var(--bd);overflow:hidden}
+.br{height:100%;width:0;background:var(--ac);border-radius:999px;transition:width .25s}.br.done{background:var(--ok)}.br.error{background:var(--er)}
+.pp{font-size:.77rem;color:var(--mu);min-width:40px;text-align:right;font-variant-numeric:tabular-nums}.te{font-size:.82rem;color:var(--er);word-break:break-word}
+details.ck{overflow:hidden}details.ck>summary{list-style:none;cursor:pointer;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;font-weight:650;font-size:.93rem;user-select:none}
+details.ck>summary::-webkit-details-marker{display:none}
+.cb{padding:14px 18px 18px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:12px}
+.cn{font-size:.81rem;color:var(--mu);background:var(--s2);border:1px solid var(--bd);border-radius:9px;padding:9px 11px}
+.tbtn{padding:6px 12px;font-size:.83rem}.tbtn.a{background:var(--ab);border-color:var(--ac);color:var(--ac)}.cp{display:none}.cp.a{display:block}
+@media(max-width:600px){.tp{flex-direction:column}.ta{width:100%;justify-content:flex-end}}
+</style>
+</head>
+<body>
+<div class="w">
+  <nav class="top" aria-label="顶部导航">
+    <div class="nl"><a class="bk" href="/">← 返回门户</a><span class="nt">全平台视频 / 音频下载</span></div>
+    <div class="ps">
+      <span class="pl">磁盘 <strong id="p-dk">--</strong></span>
+      <span class="pl">Cookie <strong id="p-ck">--</strong></span>
+      <span class="pl">yt-dlp <strong id="p-yt">--</strong></span>
+    </div>
+  </nav>
+  <section class="cd" aria-label="链接解析与下载">
+    <div class="sh"><h2 class="st">粘贴链接或分享文案</h2><span class="ht">抖音 / 小红书 / B站 / YouTube / X</span></div>
+    <textarea id="url" rows="2" placeholder="粘贴视频链接或移动端分享文案…"></textarea>
+    <div class="ct">
+      <div class="qw"><select id="qual" aria-label="画质"><option value="best">最高画质 (best)</option><option value="1080p">1080p 高清</option><option value="720p">720p 标清</option><option value="audio">仅音频 (MP3)</option></select></div>
+      <div class="bs"><button type="button" id="b-pr">解析 (Probe)</button><button type="button" id="b-dl" class="bp">直接下载</button></div>
+    </div>
+    <div id="m-fb" class="fb" role="status"></div>
+    <div id="p-cd" class="pc"><div class="pm"><span class="bg" id="p-pl">未知</span><span id="p-up"></span><span id="p-du"></span></div><div class="pt" id="p-ti"></div></div>
+  </section>
+  <section class="cd" aria-label="下载任务">
+    <div class="sh"><h2 class="st">下载任务</h2><span class="ht" id="sse">连接中…</span></div>
+    <div id="tl" class="tl"><div class="em">暂无下载任务</div></div>
+  </section>
+  <details class="ck" id="ck-box">
+    <summary><span>Cookie 管理（B站高画质 / 登录态）</span><span class="ht" id="ck-st">展开</span></summary>
+    <div class="cb">
+      <p class="cn">Cookie 仅存于服务器本地（<code>chmod 600</code>），不回显明文。</p>
+      <div class="tbs" role="tablist"><button type="button" class="tbtn a" id="t-se" role="tab">B站 SESSDATA</button><button type="button" class="tbtn" id="t-ns" role="tab">Netscape cookies.txt</button></div>
+      <div class="cp a" id="p-se"><input type="password" id="i-se" autocomplete="off" placeholder="粘贴 B 站 SESSDATA 值"></div>
+      <div class="cp" id="p-ns"><textarea id="i-ns" rows="4" placeholder="# Netscape HTTP Cookie File"></textarea></div>
+      <div class="ca"><button type="button" id="b-sv" class="bp">保存 Cookie</button><button type="button" id="b-cl" class="bd">清除 Cookie</button></div>
+      <div id="c-fb" class="fb" role="status"></div>
+    </div>
+  </details>
+</div>
+<script>
+(() => {
+  const $ = (i) => document.getElementById(i);
+  const mk = (t, c, s) => { const n = document.createElement(t); if (c) n.className = c; if (s != null) n.textContent = s; return n; };
+  const url = $("url"), qual = $("qual"), bPr = $("b-pr"), bDl = $("b-dl"), mFb = $("m-fb");
+  const pCd = $("p-cd"), pPl = $("p-pl"), pUp = $("p-up"), pDu = $("p-du"), pTi = $("p-ti");
+  const pDk = $("p-dk"), pCk = $("p-ck"), pYt = $("p-yt"), sse = $("sse"), tl = $("tl");
+  const tSe = $("t-se"), tNs = $("t-ns"), pSe = $("p-se"), pNs = $("p-ns");
+  const iSe = $("i-se"), iNs = $("i-ns"), bSv = $("b-sv"), bCl = $("b-cl"), cFb = $("c-fb"), ckSt = $("ck-st");
+  let ckMode = "sessdata", order = [];
+  const tasks = new Map(), ST = { queued: "排队中", running: "下载中", done: "已完成", error: "失败" };
+  const fb = (el, msg, ok) => { el.className = msg ? "fb s " + (ok ? "ok" : "er") : "fb"; el.textContent = msg || ""; };
+  const api = async (p, m = "GET", body) => {
+    const o = { method: m, cache: "no-store" };
+    if (body !== undefined) { o.headers = { "Content-Type": "application/json" }; o.body = JSON.stringify(body); }
+    const r = await fetch(p, o);
+    return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  const dur = (s) => {
+    if (typeof s === "string" && s.trim()) return s.trim();
+    if (typeof s !== "number" || !Number.isFinite(s) || s < 0) return "";
+    const t = Math.floor(s), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), c = t % 60, p = (n) => String(n).padStart(2, "0");
+    return h ? h + ":" + p(m) + ":" + p(c) : m + ":" + p(c);
+  };
+  const dk = (d) => typeof d?.free_mb === "number" && Number.isFinite(d.free_mb) ? (d.free_mb >= 1024 ? (d.free_mb / 1024).toFixed(1) + " GB" : Math.round(d.free_mb) + " MB") : (d?.disk_free_human || "--");
+  const setCk = (cfg) => { if (cfg === true) pCk.textContent = ckSt.textContent = "已配置"; else if (cfg === false) pCk.textContent = ckSt.textContent = "未配置"; };
+  const pctOf = (t) => t.status === "done" ? 100 : (typeof t.progress === "number" && Number.isFinite(t.progress) ? Math.max(0, Math.min(100, t.progress <= 1 && t.progress > 0 ? Math.round(t.progress * 100) : Math.round(t.progress))) : 0);
+
+  async function loadStatus() {
+    try {
+      const { ok, data: d } = await api("./api/status");
+      if (!ok) throw 0;
+      pDk.textContent = dk(d); pYt.textContent = String(d.ytdlp_version || "未知");
+      setCk(d.cookies_configured ?? d.has_cookies ?? d.cookies?.configured);
+    } catch { pDk.textContent = "离线"; }
+  }
+
+  function render() {
+    tl.textContent = "";
+    if (!order.length) return tl.appendChild(mk("div", "em", "暂无下载任务"));
+    for (const id of order) {
+      const t = tasks.get(id); if (!t) continue;
+      const st = String(t.status || "queued"), it = mk("article", "ti"), tp = mk("div", "tp"), tf = mk("div", "tf"), bgs = mk("div", "tb");
+      bgs.append(mk("span", "bg", String(t.platform_label || t.platform || "通用")), mk("span", "bg " + (ST[st] ? st : "queued"), ST[st] || st));
+      if (t.quality) bgs.appendChild(mk("span", "bg queued", String(t.quality)));
+      tf.append(bgs, mk("div", "tt", String(t.title || t.url || t.id || "未命名")));
+      const ta = mk("div", "ta");
+      if (st === "done") { const a = mk("a", "bl bp sm", "下载"); a.href = "./api/files/" + encodeURIComponent(String(t.id)); a.setAttribute("download", ""); ta.appendChild(a); }
+      const del = mk("button", "bd sm", "删除"); del.type = "button"; del.addEventListener("click", () => delTask(String(t.id))); ta.appendChild(del);
+      tp.append(tf, ta);
+      const pct = pctOf(t), pw = mk("div", "pw"), tk = mk("div", "tk"), br = mk("div", "br" + (st === "done" ? " done" : st === "error" ? " error" : ""));
+      br.style.width = pct + "%"; tk.appendChild(br); pw.append(tk, mk("span", "pp", pct + "%"));
+      it.append(tp, pw);
+      if (st === "error" && t.error) it.appendChild(mk("div", "te", String(t.error)));
+      tl.appendChild(it);
+    }
+  }
+
+  const snap = (l) => { tasks.clear(); order = []; if (Array.isArray(l)) for (const t of l) if (t?.id) { const id = String(t.id); tasks.set(id, t); order.push(id); } render(); };
+  const upsert = (t) => { if (!t?.id) return; const id = String(t.id); if (!tasks.has(id)) order.unshift(id); tasks.set(id, Object.assign({}, tasks.get(id) || {}, t)); render(); };
+  const rm = (id) => { if (!id) return; tasks.delete(id); order = order.filter((x) => x !== id); render(); };
+
+  async function loadTasks() { try { const { ok, data: d } = await api("./api/tasks"); const l = Array.isArray(d) ? d : d.tasks; if (ok && Array.isArray(l)) snap(l); } catch {} }
+  async function delTask(id) {
+    try { const { ok, data } = await api("./api/tasks/" + encodeURIComponent(id), "DELETE"); if (!ok) return fb(mFb, data.error || "删除失败", false); rm(id); loadStatus(); }
+    catch { fb(mFb, "网络异常", false); }
+  }
+
+  const onSse = (raw) => {
+    let d; try { d = JSON.parse(raw); } catch { return; }
+    if (Array.isArray(d)) snap(d); else if (Array.isArray(d?.tasks)) snap(d.tasks);
+    else if (d?.type === "deleted" && d.id) rm(String(d.id)); else if (d?.task?.id) upsert(d.task); else if (d?.id) upsert(d);
+  };
+  function connect() {
+    const es = new EventSource("./api/events");
+    es.onopen = () => { sse.textContent = "已连接"; };
+    es.onmessage = (e) => onSse(e.data);
+    for (const ev of ["snapshot", "tasks", "task_update", "task", "update", "deleted"]) es.addEventListener(ev, (e) => onSse(e.data));
+    es.onerror = () => { sse.textContent = "重连中…"; };
+  }
+
+  async function probe() {
+    const raw = url.value.trim(); if (!raw) return fb(mFb, "请先粘贴链接", false);
+    fb(mFb, ""); bPr.disabled = true; bPr.textContent = "解析中…";
+    try {
+      const { ok, status, data: d } = await api("./api/probe", "POST", { url: raw });
+      if (!ok) { pCd.classList.remove("s"); return fb(mFb, d.error || "解析失败 (" + status + ")", false); }
+      pPl.textContent = String(d.platform_label || d.platform || "通用");
+      pUp.textContent = d.uploader ? "作者: " + d.uploader : "";
+      const tm = dur(d.duration_string || d.duration); pDu.textContent = tm ? "时长: " + tm : "";
+      pTi.textContent = String(d.title || d.url || "已解析"); pCd.classList.add("s");
+    } catch { fb(mFb, "解析请求失败", false); } finally { bPr.disabled = false; bPr.textContent = "解析 (Probe)"; }
+  }
+
+  async function download() {
+    const raw = url.value.trim(); if (!raw) return fb(mFb, "请先粘贴链接", false);
+    fb(mFb, ""); bDl.disabled = true; bDl.textContent = "提交中…";
+    try {
+      const { ok, status, data: d } = await api("./api/tasks", "POST", { url: raw, quality: qual.value });
+      if (!ok) return fb(mFb, d.error || "创建失败 (" + status + ")", false);
+      const t = d.task || d; if (t?.id) upsert(t); else loadTasks();
+      url.value = ""; pCd.classList.remove("s"); fb(mFb, "已加入下载队列", true);
+    } catch { fb(mFb, "提交失败", false); } finally { bDl.disabled = false; bDl.textContent = "直接下载"; }
+  }
+
+  const setTab = (m) => { ckMode = m; const s = m === "sessdata"; tSe.classList.toggle("a", s); tNs.classList.toggle("a", !s); pSe.classList.toggle("a", s); pNs.classList.toggle("a", !s); fb(cFb, ""); };
+  async function saveCk() {
+    const v = (ckMode === "sessdata" ? iSe.value : iNs.value).trim(); if (!v) return fb(cFb, "请输入 Cookie", false);
+    bSv.disabled = true;
+    try {
+      const body = ckMode === "sessdata" ? { mode: "sessdata", sessdata: v, content: v } : { mode: "netscape", content: v };
+      const { ok, status, data: d } = await api("./api/cookies", "POST", body);
+      if (!ok) return fb(cFb, d.error || "保存失败 (" + status + ")", false);
+      iSe.value = iNs.value = ""; fb(cFb, "已保存 (chmod 600)", true); setCk(true); loadStatus();
+    } catch { fb(cFb, "保存失败", false); } finally { bSv.disabled = false; }
+  }
+  async function clearCk() {
+    bCl.disabled = true;
+    try {
+      const { ok, status } = await api("./api/cookies", "DELETE");
+      if (!ok) return fb(cFb, "清除失败 (" + status + ")", false);
+      iSe.value = iNs.value = ""; fb(cFb, "已清除 Cookie", true); setCk(false); loadStatus();
+    } catch { fb(cFb, "清除失败", false); } finally { bCl.disabled = false; }
+  }
+
+  bPr.addEventListener("click", probe); bDl.addEventListener("click", download);
+  tSe.addEventListener("click", () => setTab("sessdata")); tNs.addEventListener("click", () => setTab("netscape"));
+  bSv.addEventListener("click", saveCk); bCl.addEventListener("click", clearCk);
+  url.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") download(); });
+  loadStatus(); loadTasks(); connect();
+})();
+</script>
+</body>
+</html>
