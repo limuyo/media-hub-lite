@@ -1,0 +1,38 @@
+{$DOMAIN::80} {
+	@not_sse not path /media/api/events
+	encode @not_sse zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Tomato Novel WebUI uses its own native TOMATO_WEB_PASSWORD login (no double-auth)
+	handle /tomato* {
+		reverse_proxy 172.28.0.20:18423 {
+			header_up Host {http.request.host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# SSE stream: disable response buffering
+	handle /media/api/events {
+		basic_auth {
+			{$ACCESS_USER:admin} {$ACCESS_PASS_HASH}
+		}
+		reverse_proxy 172.28.0.30:8080 {
+			flush_interval -1
+		}
+	}
+
+	# Media Hub frontend & API
+	handle {
+		basic_auth {
+			{$ACCESS_USER:admin} {$ACCESS_PASS_HASH}
+		}
+		reverse_proxy 172.28.0.30:8080
+	}
+}

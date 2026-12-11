@@ -1,0 +1,11 @@
+save_path: "/data/books"
+novel_format: "epub"
+bulk_files: false
+auto_clear_dump: true
+auto_open_downloaded_files: false
+ask_format_after_download: false
+enable_audiobook: false
+audiobook_format: "mp3"
+audiobook_voice: "zh-CN-XiaoxiaoNeural"
+audiobook_concurrency: 8
+enable_segment_comments: false

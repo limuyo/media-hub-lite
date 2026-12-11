@@ -1,0 +1,21 @@
+# Secrets & runtime environment
+.env
+.env.*
+!.env.example
+secrets/
+
+# Persistent runtime data
+data/
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
