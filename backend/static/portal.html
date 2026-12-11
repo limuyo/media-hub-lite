@@ -6,30 +6,34 @@
 <title>Media Hub Lite · 个人资源下载中心</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2318181b'/%3E%3Cpath d='M32 16v22l-9-9m9 9l9-9M18 46h28' stroke='%2338bdf8' stroke-width='4.5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
 <style>
-:root{color-scheme:light dark;--bg:#f6f7f9;--sf:#fff;--hv:#fafafa;--bd:#e4e6eb;--bds:#cfd4dc;--tx:#14171a;--mu:#5b6472;--ac:#0284c7;--ab:rgba(2,132,199,.1);--a2:#d97706;--a2b:rgba(217,119,6,.1);--ok:#15803d;--er:#b91c1c;--sh:0 6px 20px rgba(15,23,42,.06)}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0e12;--sf:#141820;--hv:#191f2a;--bd:#232a36;--bds:#323c4e;--tx:#f1f5f9;--mu:#94a3b8;--ac:#38bdf8;--ab:rgba(56,189,248,.14);--a2:#fbbf24;--a2b:rgba(251,191,36,.14);--ok:#4ade80;--er:#f87171;--sh:0 10px 28px rgba(0,0,0,.35)}}
+:root{color-scheme:light dark;--bg:#f6f7f9;--sf:#fff;--hv:#fafafa;--bd:#e4e6eb;--bds:#cfd4dc;--tx:#14171a;--mu:#5b6472;--ac:#0284c7;--ab:rgba(2,132,199,.1);--a2:#d97706;--a2b:rgba(217,119,6,.1);--a3:#db2777;--a3b:rgba(219,39,119,.1);--ok:#15803d;--er:#b91c1c;--sh:0 6px 20px rgba(15,23,42,.06)}
+@media(prefers-color-scheme:dark){:root{--bg:#0c0e12;--sf:#141820;--hv:#191f2a;--bd:#232a36;--bds:#323c4e;--tx:#f1f5f9;--mu:#94a3b8;--ac:#38bdf8;--ab:rgba(56,189,248,.14);--a2:#fbbf24;--a2b:rgba(251,191,36,.14);--a3:#f472b6;--a3b:rgba(244,114,182,.14);--ok:#4ade80;--er:#f87171;--sh:0 10px 28px rgba(0,0,0,.35)}}
 *{box-sizing:border-box;margin:0;padding:0}
 body{min-height:100vh;padding:24px 16px;background:var(--bg);color:var(--tx);line-height:1.6;font-family:system-ui,-apple-system,"PingFang SC",sans-serif;display:flex;align-items:center;justify-content:center}
-main{width:100%;max-width:780px}
+main{width:100%;max-width:980px}
 header{margin-bottom:20px;display:flex;flex-direction:column;gap:6px}
 .br,.pl,.ch,.cf{display:flex;align-items:center}.br{gap:10px}
 .ic,.bg{width:40px;height:40px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
-.ic,.bg.m{background:var(--ab);color:var(--ac)}.bg.t{background:var(--a2b);color:var(--a2)}
+.ic,.bg.m{background:var(--ab);color:var(--ac)}.bg.t{background:var(--a2b);color:var(--a2)}.bg.v{background:var(--a3b);color:var(--a3)}
 h1{font-size:clamp(1.25rem,2.6vw,1.6rem);font-weight:700}
-.sub,.c p{color:var(--mu);font-size:.91rem}
+.sub,.c p{color:var(--mu);font-size:.9rem}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
 .pl{gap:6px;padding:5px 11px;border-radius:999px;background:var(--sf);border:1px solid var(--bd);font-size:.82rem;color:var(--mu)}
 .pl strong{color:var(--tx);font-weight:600}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mu)}.dot.ok{background:var(--ok)}.dot.err{background:var(--er)}
-.g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-@media(max-width:640px){.g{grid-template-columns:1fr}}
+.g{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+@media(max-width:860px){.g{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.g{grid-template-columns:1fr}}
 .c{display:flex;flex-direction:column;gap:11px;padding:20px;background:var(--sf);border:1px solid var(--bd);border-radius:15px;box-shadow:var(--sh);text-decoration:none;color:inherit;transition:.15s}
 .c:hover,.c:focus-visible{transform:translateY(-2px);border-color:var(--bds);background:var(--hv);outline:none}
 .ch,.cf{justify-content:space-between;gap:10px}
-.pt{font:500 .78rem ui-monospace,Consolas,monospace;padding:2px 9px;border-radius:999px;border:1px solid var(--bd);color:var(--mu)}
-.c h2{font-size:1.08rem;font-weight:650}.c p{flex:1}
+.pt{font:500 .76rem ui-monospace,Consolas,monospace;padding:2px 9px;border-radius:999px;border:1px solid var(--bd);color:var(--mu)}
+.c h2{font-size:1.05rem;font-weight:650}.c p{flex:1}
+.tags{display:flex;flex-wrap:wrap;gap:6px}
+.tg{font-size:.76rem;padding:2px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--bd);color:var(--mu)}
+.tg.ok{color:var(--ok);border-color:var(--ok)}
 .cf{padding-top:10px;border-top:1px solid var(--bd);font-size:.85rem;font-weight:600;color:var(--ac)}
-.c.t .cf{color:var(--a2)}
+.c.t .cf{color:var(--a2)}.c.v .cf{color:var(--a3)}
 footer{margin-top:20px;text-align:center;font-size:.78rem;color:var(--mu)}
 </style>
 </head>
@@ -61,21 +65,48 @@ footer{margin-top:20px;text-align:center;font-size:.78rem;color:var(--mu)}
     <p>番茄小说极速检索与 EPUB 电子书打包下载，支持链接/书号直达（独立密码登录）。</p>
     <div class="cf"><span>进入小说下载</span><span>→</span></div>
   </a>
+  <a class="c v" href="/media/#vip-cd">
+    <div class="ch"><div class="bg v" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1z"/></svg></div><span class="pt">/media/#vip-cd</span></div>
+    <h2>B 站大会员大积分与补货监控</h2>
+    <p>大会员大积分自动签到领任务，叠加关键词库存补货监控与 Bark / Telegram 实时推送。</p>
+    <div class="tags"><span class="tg" id="vp">大积分: 检测中…</span><span class="tg" id="ml">补货监控: 检测中…</span></div>
+    <div class="cf"><span>进入大积分与监控</span><span>→</span></div>
+  </a>
 </section>
 <footer>Media Hub Lite · 仅限个人自用</footer>
 </main>
 <script>
 (() => {
   const $ = (i) => document.getElementById(i);
-  const d = $("d"), s = $("s"), k = $("k"), y = $("y"), c = $("c");
+  const d = $("d"), s = $("s"), k = $("k"), y = $("y"), c = $("c"), vp = $("vp"), ml = $("ml");
+  const opt = { headers: { Accept: "application/json" }, cache: "no-store" };
   const dk = (x) => typeof x?.free_mb === "number" && Number.isFinite(x.free_mb)
     ? (x.free_mb >= 1024 ? (x.free_mb / 1024).toFixed(1) + " GB" : Math.round(x.free_mb) + " MB")
     : (x?.disk_free_human || "--");
   const ck = (x) => { const v = x?.cookies_configured ?? x?.has_cookies ?? x?.cookies?.configured; return v === true ? "已配置" : v === false ? "未配置" : "--"; };
-  fetch("/media/api/status", { headers: { Accept: "application/json" }, cache: "no-store" })
+  fetch("/media/api/status", opt)
     .then((r) => { if (!r.ok) throw 0; return r.json(); })
     .then((x) => { d.className = "dot ok"; s.textContent = "在线"; k.textContent = dk(x); y.textContent = String(x.ytdlp_version || "未知"); c.textContent = ck(x); })
     .catch(() => { d.className = "dot err"; s.textContent = "后端离线"; k.textContent = "无法获取"; y.textContent = c.textContent = "--"; });
+  fetch("/media/api/bili-vip/status", opt)
+    .then((r) => { if (!r.ok) throw 0; return r.json(); })
+    .then((x) => {
+      const pt = x?.last_run?.points_after;
+      if (typeof pt === "number" && Number.isFinite(pt)) { vp.textContent = "大积分 " + pt; vp.className = "tg ok"; }
+      else if (x?.cookie_ready) { vp.textContent = "签到已就绪"; vp.className = "tg ok"; }
+      else { vp.textContent = "待配置 Cookie"; }
+    })
+    .catch(() => { vp.textContent = "大积分: 暂不可用"; });
+  fetch("/media/api/bili-mall/status", opt)
+    .then((r) => { if (!r.ok) throw 0; return r.json(); })
+    .then((x) => {
+      const kws = Array.isArray(x?.keywords) ? x.keywords.filter(Boolean) : [];
+      const items = x?.last_check?.matched || x?.matched_items || x?.items || [];
+      const av = typeof x?.available_count === "number" ? x.available_count : (Array.isArray(items) ? items.filter((i) => i && (i.in_stock || i.available || Number(i.stock) > 0)).length : 0);
+      ml.textContent = kws.length ? "监控 " + kws.length + " 词 · 可用 " + av : "未设监控词";
+      if (av > 0) ml.className = "tg ok";
+    })
+    .catch(() => { ml.textContent = "补货监控: 暂不可用"; });
 })();
 </script>
 </body>

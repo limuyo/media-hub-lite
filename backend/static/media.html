@@ -20,7 +20,8 @@ body{min-height:100vh;padding:18px 14px 40px;background:var(--bg);color:var(--tx
 .cd{padding:18px}.sh{margin-bottom:10px}.st{font-size:.96rem;font-weight:650}.ht{font-size:.8rem;color:var(--mu)}
 textarea,input,select{width:100%;font:inherit;font-size:.92rem;color:var(--tx);background:var(--s2);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;outline:none}
 textarea:focus,input:focus,select:focus{border-color:var(--ac)}textarea{resize:vertical;min-height:64px}
-.ct{margin-top:10px}.qw{flex:1 1 170px;min-width:145px}
+.qd{margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:.82rem}.qd:empty{display:none}
+.ct{margin-top:10px}.qw{flex:1 1 170px;min-width:145px}.mkw{flex:1 1 220px;min-width:180px}
 button,.bl{font:inherit;font-size:.87rem;font-weight:600;padding:9px 14px;border-radius:10px;border:1px solid var(--bd);background:var(--s2);color:var(--tx);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px}
 button:hover:not(:disabled),.bl:hover{border-color:var(--bds)}button:disabled{opacity:.55;cursor:not-allowed}
 .bp{background:var(--ac);border-color:var(--ac);color:#fff}.bp:hover:not(:disabled){background:var(--ach);border-color:var(--ach)}
@@ -47,6 +48,8 @@ details.ck>summary::-webkit-details-marker{display:none}
 .tbtn{padding:6px 12px;font-size:.83rem}.tbtn.a{background:var(--ab);border-color:var(--ac);color:var(--ac)}.cp{display:none}.cp.a{display:block}
 .vl{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px}.vl:empty{display:none}
 .vi{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;background:var(--s2);border:1px solid var(--bd);font-size:.78rem;color:var(--tx)}
+.pr{color:var(--mu);font-size:.75rem}
+.ms{margin-top:14px;padding-top:14px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:8px}.ms .sh{margin-bottom:0}.ms .ct{margin-top:2px}.ms .vl{margin-top:2px}
 .hd{display:none}
 @media(max-width:600px){.tp{flex-direction:column}.ta{width:100%;justify-content:flex-end}}
 </style>
@@ -60,6 +63,7 @@ details.ck>summary::-webkit-details-marker{display:none}
 <section class="cd" aria-label="链接解析与下载">
 <div class="sh"><h2 class="st">粘贴链接、BV号或分享文案</h2><span class="ht">B站 BV/av · 番茄小说 · 抖音 · 小红书 · YouTube · X</span></div>
 <textarea id="url" rows="2" placeholder="粘贴 B站 BV号/链接、番茄小说链接/书号 或全网视频分享文案…"></textarea>
+<div id="qd-bar" class="qd" aria-live="polite"></div>
 <div class="ct">
 <div class="qw"><select id="qual" aria-label="画质"><option value="best">最高画质 (best)</option><option value="1080p">1080p 高清</option><option value="720p">720p 标清</option><option value="audio">仅音频 (MP3)</option></select></div>
 <div class="bs"><button type="button" id="b-pr">解析 (Probe)</button><button type="button" id="b-dl" class="bp">直接下载</button></div>
@@ -98,20 +102,34 @@ details.ck>summary::-webkit-details-marker{display:none}
 </div>
 <div id="v-fb" class="fb" role="status"></div>
 <div id="v-ls" class="vl"></div>
+<div class="ms" id="mall-box" aria-label="大积分补货监控与推送">
+<div class="sh">
+<div class="nl"><h3 class="st">大积分补货监控 + 推送</h3><span class="bg queued" id="m-bk">Bark 未配置</span><span class="bg queued" id="m-tg">Telegram 未配置</span></div>
+<div class="ps"><span class="pl">已监控 <strong id="m-kc">0</strong> 个关键词</span><span class="pl">可用 <strong id="m-av">0</strong> 件</span></div>
+</div>
+<div class="ct">
+<div class="mkw"><input type="text" id="m-kw" autocomplete="off" placeholder="监控关键词，逗号分隔，如：大会员,B币"></div>
+<div class="bs"><button type="button" id="b-ms" class="sm">保存关键词</button><button type="button" id="b-mc" class="bp sm">立即扫描库存</button></div>
+</div>
+<div id="m-mfb" class="fb" role="status"></div>
+<div id="m-ls" class="vl"></div>
+</div>
 </section>
 </div>
 <script>
 (()=>{
 const $=i=>document.getElementById(i);
 const mk=(t,c,s)=>{const n=document.createElement(t);if(c)n.className=c;if(s!=null)n.textContent=s;return n;};
-const url=$("url"),qual=$("qual"),bPr=$("b-pr"),bDl=$("b-dl"),mFb=$("m-fb");
+const url=$("url"),qdBar=$("qd-bar"),qual=$("qual"),bPr=$("b-pr"),bDl=$("b-dl"),mFb=$("m-fb");
 const pCd=$("p-cd"),pPl=$("p-pl"),pUp=$("p-up"),pDu=$("p-du"),pTi=$("p-ti"),pEx=$("p-ex");
 const pDk=$("p-dk"),pCk=$("p-ck"),pYt=$("p-yt"),sse=$("sse"),tl=$("tl");
 const tSe=$("t-se"),tNs=$("t-ns"),pSe=$("p-se"),pNs=$("p-ns");
 const iSe=$("i-se"),iNs=$("i-ns"),bSv=$("b-sv"),bCl=$("b-cl"),cFb=$("c-fb"),ckSt=$("ck-st");
 const vCk=$("v-ck"),vSc=$("v-sc"),vPt=$("v-pt"),vGn=$("v-gn"),vExW=$("v-ex-w"),vEx=$("v-ex");
 const vTmW=$("v-tm-w"),vTm=$("v-tm"),bVp=$("b-vp"),vFb=$("v-fb"),vLs=$("v-ls");
-let ckMode="sessdata",order=[],vipBusy=false,vipState=null;
+const mBk=$("m-bk"),mTg=$("m-tg"),mKc=$("m-kc"),mAv=$("m-av"),mKw=$("m-kw");
+const bMs=$("b-ms"),bMc=$("b-mc"),mMfb=$("m-mfb"),mLs=$("m-ls");
+let ckMode="sessdata",order=[],vipBusy=false,vipState=null,mallBusy=false,mallState=null,qdTimer=null,qdSeq=0;
 const tasks=new Map(),ST={queued:"排队中",running:"下载中",done:"已完成",error:"失败"};
 const safeHref=u=>typeof u==="string"&&u.startsWith("/")&&!u.startsWith("//")?u:"/tomato/";
 const fb=(el,msg,ok,href,lt)=>{
@@ -140,6 +158,91 @@ if(["done","ok","completed","claimed","signed","already_done","already_claimed",
 if(v.startsWith("failed")||["error","fail"].includes(v))return"bg error";
 return"bg queued";
 };
+const isAvail=it=>Boolean(it&&(it.in_stock??it.available??(typeof it.stock==="number"?it.stock>0:(typeof it.left==="number"?it.left>0:it.status==="available"||it.status==="in_stock"))));
+const fmtPrice=it=>{
+if(it.price_text)return String(it.price_text);
+if(typeof it.points==="number"&&Number.isFinite(it.points))return it.points+" 积分";
+if(typeof it.point==="number"&&Number.isFinite(it.point))return it.point+" 积分";
+if(it.price!=null&&it.price!=="")return String(it.price);
+return"";
+};
+function renderQd(d){
+qdBar.textContent="";
+if(!d||!d.ok)return;
+if(d.platform==="tomato"){
+const bid=d.book_id?" #"+d.book_id:"";
+qdBar.appendChild(mk("span","bg done","已识别: 番茄小说"+bid));
+const a=mk("a","bl bt sm","前往番茄小说 →");a.href=safeHref(d.redirect_url);qdBar.appendChild(a);
+return;
+}
+const pg=typeof d.page==="number"&&d.page>1?" (P"+d.page+")":"";
+qdBar.appendChild(mk("span","bg","已识别: "+String(d.platform_label||d.platform||"通用")+pg));
+}
+async function runQuickDetect(raw,seq){
+try{
+const{ok,data:d}=await api("./api/quick-detect?q="+encodeURIComponent(raw));
+if(seq!==qdSeq||url.value.trim()!==raw)return;
+if(ok&&d?.ok)renderQd(d);else qdBar.textContent="";
+}catch{if(seq===qdSeq)qdBar.textContent="";}
+}
+function onUrlInput(){
+clearTimeout(qdTimer);qdSeq+=1;
+const raw=url.value.trim();
+if(!raw){qdBar.textContent="";return;}
+const seq=qdSeq;
+qdTimer=setTimeout(()=>runQuickDetect(raw,seq),220);
+}
+function renderMall(st){
+if(!st||typeof st!=="object")return;
+mallState=Object.assign({},mallState||{},st);
+const s=mallState;
+const bk=s.notify_bark??s.bark_configured??s.notify?.bark??s.notifications?.bark??s.channels?.bark;
+const tg=s.notify_telegram??s.telegram_configured??s.notify?.telegram??s.notifications?.telegram??s.channels?.telegram;
+if(bk!==undefined){mBk.className=bk?"bg done":"bg queued";mBk.textContent=bk?"Bark 已配置":"Bark 未配置";}
+if(tg!==undefined){mTg.className=tg?"bg done":"bg queued";mTg.textContent=tg?"Telegram 已配置":"Telegram 未配置";}
+const kws=Array.isArray(s.keywords)?s.keywords.map(x=>String(x).trim()).filter(Boolean):(typeof s.keywords==="string"?s.keywords.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean):[]);
+mKc.textContent=String(kws.length);
+if(document.activeElement!==mKw&&s.keywords!==undefined)mKw.value=kws.join(",");
+const items=s.last_check?.matched??s.last_check?.items??s.matched_items??s.matched??s.items??s.skus??[];
+const list=Array.isArray(items)?items.filter(x=>x&&typeof x==="object"):[];
+const av=typeof s.available_count==="number"?s.available_count:(typeof s.last_check?.available_count==="number"?s.last_check.available_count:list.filter(isAvail).length);
+mAv.textContent=String(av);
+const busy=Boolean(s.checking||s.running)||mallBusy;
+bMc.disabled=busy;bMc.textContent=busy?"扫描中…":"立即扫描库存";
+mLs.textContent="";
+for(const it of list){
+const row=mk("span","vi"),avb=isAvail(it),pr=fmtPrice(it);
+row.append(mk("span",avb?"bg done":"bg queued",avb?"有货":"售罄"),mk("span","",String(it.title||it.name||it.sku_name||it.goods_name||"商品")));
+if(pr)row.appendChild(mk("span","pr",pr));
+mLs.appendChild(row);
+}
+}
+async function loadMall(){
+try{const{ok,data:d}=await api("./api/bili-mall/status");if(ok&&d&&typeof d==="object")renderMall(d);}catch{}
+}
+async function saveMallKw(){
+const kws=mKw.value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+bMs.disabled=true;fb(mMfb,"");
+try{
+const{ok,status,data:d}=await api("./api/bili-mall/config","POST",{keywords:kws});
+if(!ok)return fb(mMfb,d.error||"保存失败 ("+status+")",false);
+renderMall(Object.assign({},d,{keywords:Array.isArray(d.keywords)?d.keywords:kws}));
+fb(mMfb,"已保存 "+kws.length+" 个监控关键词",true);
+loadMall();
+}catch{fb(mMfb,"保存关键词失败",false);}finally{bMs.disabled=false;}
+}
+async function checkMall(){
+mallBusy=true;bMc.disabled=true;bMc.textContent="扫描中…";fb(mMfb,"");
+try{
+const{ok,status,data:d}=await api("./api/bili-mall/check","POST");
+if(!ok)return fb(mMfb,d.error||"扫描失败 ("+status+")",false);
+renderMall(d.last_check?d:Object.assign({},mallState||{},{checking:false,last_check:d,matched:d.matched??d.items,available_count:d.available_count}));
+if(d.error)return fb(mMfb,String(d.error),false);
+const list=Array.isArray(d.matched)?d.matched:(Array.isArray(d.items)?d.items:[]);
+const av=typeof d.available_count==="number"?d.available_count:list.filter(isAvail).length;
+fb(mMfb,d.message||("扫描完成，命中 "+list.length+" 件，可用 "+av+" 件"),d.ok!==false);
+}catch{fb(mMfb,"扫描库存请求失败",false);}finally{mallBusy=false;loadMall();}
+}
 function renderVip(st){
 if(!st||typeof st!=="object")return;
 vipState=st;
@@ -241,6 +344,7 @@ function connect(){
 const es=new EventSource("./api/events");es.onopen=()=>{sse.textContent="已连接";};es.onmessage=e=>onSse(e.data);
 for(const ev of["snapshot","tasks","task_update","task","update","deleted"])es.addEventListener(ev,e=>onSse(e.data));
 es.addEventListener("bili_vip",e=>{try{const d=JSON.parse(e.data);if(d&&typeof d==="object")renderVip(d);}catch{}});
+es.addEventListener("bili_mall",e=>{try{const d=JSON.parse(e.data);if(d&&typeof d==="object")renderMall(d);}catch{}});
 es.onerror=()=>{sse.textContent="重连中…";};
 }
 async function probe(){
@@ -275,7 +379,7 @@ try{
 const{ok,status,data:d}=await api("./api/tasks","POST",{url:raw,quality:qual.value});
 if(!ok){if(status===400&&d.redirect_url)return fb(mFb,d.error||"番茄小说请前往专用下载页",false,d.redirect_url,"前往番茄小说下载 →");return fb(mFb,d.error||"创建失败 ("+status+")",false);}
 const t=d.task||d;if(t?.id)upsert(t);else loadTasks();
-url.value="";pCd.classList.remove("s");pEx.textContent="";fb(mFb,"已加入下载队列",true);
+url.value="";qdBar.textContent="";pCd.classList.remove("s");pEx.textContent="";fb(mFb,"已加入下载队列",true);
 }catch{fb(mFb,"提交失败",false);}finally{bDl.disabled=false;bDl.textContent="直接下载";}
 }
 const setTab=m=>{ckMode=m;const s=m==="sessdata";tSe.classList.toggle("a",s);tNs.classList.toggle("a",!s);pSe.classList.toggle("a",s);pNs.classList.toggle("a",!s);fb(cFb,"");};
@@ -286,19 +390,21 @@ try{
 const body=ckMode==="sessdata"?{mode:"sessdata",sessdata:v,content:v}:{mode:"netscape",content:v};
 const{ok,status,data:d}=await api("./api/cookies","POST",body);
 if(!ok)return fb(cFb,d.error||"保存失败 ("+status+")",false);
-iSe.value=iNs.value="";fb(cFb,"已保存 (chmod 600)",true);setCk(true);loadStatus();loadVip();
+iSe.value=iNs.value="";fb(cFb,"已保存 (chmod 600)",true);setCk(true);loadStatus();loadVip();loadMall();
 }catch{fb(cFb,"保存失败",false);}finally{bSv.disabled=false;}
 }
 async function clearCk(){
 bCl.disabled=true;
-try{const{ok,status}=await api("./api/cookies","DELETE");if(!ok)return fb(cFb,"清除失败 ("+status+")",false);iSe.value=iNs.value="";fb(cFb,"已清除 Cookie",true);setCk(false);loadStatus();loadVip();}catch{fb(cFb,"清除失败",false);}finally{bCl.disabled=false;}
+try{const{ok,status}=await api("./api/cookies","DELETE");if(!ok)return fb(cFb,"清除失败 ("+status+")",false);iSe.value=iNs.value="";fb(cFb,"已清除 Cookie",true);setCk(false);loadStatus();loadVip();loadMall();}catch{fb(cFb,"清除失败",false);}finally{bCl.disabled=false;}
 }
+url.addEventListener("input",onUrlInput);
 bPr.addEventListener("click",probe);bDl.addEventListener("click",download);
 tSe.addEventListener("click",()=>setTab("sessdata"));tNs.addEventListener("click",()=>setTab("netscape"));
 bSv.addEventListener("click",saveCk);bCl.addEventListener("click",clearCk);
 bVp.addEventListener("click",runVip);
+bMs.addEventListener("click",saveMallKw);bMc.addEventListener("click",checkMall);
 url.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")download();});
-loadStatus();loadTasks();loadVip();connect();
+loadStatus();loadTasks();loadVip();loadMall();connect();
 })();
 </script>
 </body>

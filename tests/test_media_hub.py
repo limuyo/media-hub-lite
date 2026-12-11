@@ -1289,5 +1289,294 @@ class TestPerformanceAndVpsOptimizations(unittest.TestCase):
         self.assertTrue(custom_report["ok"])
         self.assertTrue(custom_calls)
 
+
+
+class TestIntegratedHubAndMallWatcher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bili_vip = _import_backend_module("bili_vip")
+        cls.app = _import_backend_module("app")
+
+    def test_bili_mall_watcher_fetch_and_match(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_requester(method, url, headers, body_bytes, timeout):
+            calls.append((method, url))
+            self.assertEqual(method, "GET")
+            self.assertIn("/x/vip_point/sku/list", url)
+            return {
+                "code": 0,
+                "message": "0",
+                "data": {
+                    "skus": [
+                        {
+                            "token": "sku-vip-month",
+                            "title": "B站大会员月卡",
+                            "price": 1500,
+                            "purchase_button": {"status": "available"},
+                            "inventory": {"available_num": 12, "status": 1},
+                            "next_sold_time": 0,
+                        },
+                        {
+                            "token": "sku-bcoin-5",
+                            "title": "5 B币券",
+                            "price": 500,
+                            "purchase_button": {"status": "sold_out"},
+                            "inventory": {"available_num": 0, "status": 0},
+                            "next_sold_time": 1700000000,
+                        },
+                        {
+                            "token": "sku-figure-01",
+                            "title": "限定手办周边",
+                            "price": 9999,
+                            "purchase_button": {"status": "available"},
+                            "inventory": {"available_num": 3, "status": 1},
+                            "next_sold_time": 0,
+                        },
+                    ]
+                },
+            }
+
+        watcher = self.bili_vip.BiliMallWatcher(
+            {"DedeUserID": "10001", "SESSDATA": "unit_test_mall_sess", "bili_jct": "unit_test_mall_jct"},
+            requester=fake_requester,
+        )
+        skus = watcher.fetch_skus(page=1, page_size=20)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(skus), 3)
+
+        by_token = {s["token"]: s for s in skus}
+        self.assertTrue(by_token["sku-vip-month"]["available"])
+        self.assertEqual(by_token["sku-vip-month"]["status"], "available")
+        self.assertEqual(by_token["sku-vip-month"]["price"], 1500)
+
+        self.assertFalse(by_token["sku-bcoin-5"]["available"])
+        self.assertEqual(by_token["sku-bcoin-5"]["status"], "sold_out")
+        self.assertEqual(by_token["sku-bcoin-5"]["next_sold_time"], 1700000000)
+
+        matched = self.bili_vip.BiliMallWatcher.match_skus(skus, ["大会员", "b币"])
+        self.assertEqual([m["token"] for m in matched], ["sku-vip-month", "sku-bcoin-5"])
+
+        all_matched = self.bili_vip.BiliMallWatcher.match_skus(skus, [])
+        self.assertEqual(len(all_matched), 3)
+
+    def test_send_push_notification_bark_and_telegram_no_secret_leak(self) -> None:
+        bark_url = "https://api.day.app/unit_test_bark_secret_key_999"
+        tg_token = "123456789:UNIT_TEST_TG_BOT_SECRET_TOKEN_XYZ"
+        tg_chat_id = "987654321"
+        recorded: list[tuple[str, str, dict]] = []
+
+        def fake_ok_requester(method, url, headers, body_bytes, timeout):
+            payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            recorded.append((method, url, payload))
+            if url == bark_url:
+                return {"code": 200, "message": "success"}
+            if "api.telegram.org" in url:
+                return {"ok": True, "result": {"message_id": 42}}
+            raise AssertionError(f"Unexpected push URL: {url}")
+
+        sent = self.bili_vip.send_push_notification(
+            "商城上新提醒",
+            "B站大会员月卡 (1500积分)",
+            bark_url=bark_url,
+            tg_token=tg_token,
+            tg_chat_id=tg_chat_id,
+            requester=fake_ok_requester,
+        )
+        self.assertEqual(sent, ["bark", "telegram"])
+        self.assertEqual(len(recorded), 2)
+
+        bark_call = recorded[0]
+        self.assertEqual(bark_call[0], "POST")
+        self.assertEqual(bark_call[1], bark_url)
+        self.assertEqual(
+            bark_call[2],
+            {"title": "商城上新提醒", "body": "B站大会员月卡 (1500积分)"},
+        )
+
+        tg_call = recorded[1]
+        self.assertEqual(tg_call[0], "POST")
+        self.assertEqual(tg_call[1], f"https://api.telegram.org/bot{tg_token}/sendMessage")
+        self.assertEqual(
+            tg_call[2],
+            {"chat_id": tg_chat_id, "text": "商城上新提醒\nB站大会员月卡 (1500积分)"},
+        )
+
+        def fake_error_requester(method, url, headers, body_bytes, timeout):
+            raise RuntimeError(f"upstream failed for {url} with {bark_url} and {tg_token}")
+
+        sent_err = self.bili_vip.send_push_notification(
+            "商城上新提醒",
+            "测试错误不泄露密钥",
+            bark_url=bark_url,
+            tg_token=tg_token,
+            tg_chat_id=tg_chat_id,
+            requester=fake_error_requester,
+        )
+        self.assertEqual(sent_err, [])
+        err_serialized = json.dumps(sent_err, ensure_ascii=False)
+        self.assertNotIn(bark_url, err_serialized)
+        self.assertNotIn(tg_token, err_serialized)
+
+    def test_bili_mall_http_endpoints_persistence_dedup_and_secret_hygiene(self) -> None:
+        bark_url = "https://api.day.app/unit_test_http_bark_secret_abc"
+        tg_token = "99887766:UNIT_TEST_HTTP_TG_SECRET_TOKEN"
+        tg_chat_id = "11223344"
+        push_calls: list[tuple[str, str]] = []
+
+        def fake_mall_requester(method, url, headers, body_bytes, timeout):
+            if method == "GET" and "/x/vip_point/sku/list" in url:
+                return {
+                    "code": 0,
+                    "data": {
+                        "skus": [
+                            {
+                                "token": "sku-vip-1",
+                                "title": "大会员月卡",
+                                "price": 1500,
+                                "purchase_button": {"status": "available"},
+                                "inventory": {"available_num": 5, "status": 1},
+                                "next_sold_time": 0,
+                            },
+                            {
+                                "token": "sku-soldout-2",
+                                "title": "大会员季卡",
+                                "price": 4000,
+                                "purchase_button": {"status": "sold_out"},
+                                "inventory": {"available_num": 0, "status": 0},
+                                "next_sold_time": 1700000100,
+                            },
+                        ]
+                    },
+                }
+            if method == "POST" and url == bark_url:
+                push_calls.append(("bark", url))
+                return {"code": 200, "message": "ok"}
+            if method == "POST" and f"bot{tg_token}/sendMessage" in url:
+                push_calls.append(("telegram", url))
+                return {"ok": True}
+            raise AssertionError(f"Unexpected requester call: {method} {url}")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self.app.AppConfig(
+                data_dir=td_path / "downloads",
+                cookie_file=td_path / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+                notify_bark_url=bark_url,
+                notify_tg_bot_token=tg_token,
+                notify_tg_chat_id=tg_chat_id,
+            )
+            st = self.app.MediaHubApp(
+                cfg,
+                bili_mall_requester=fake_mall_requester,
+                start_background=False,
+            )
+            srv = self.app.create_server(cfg, app_state=st, host="127.0.0.1", port=0)
+            host, port = srv.server_address[:2]
+            base_url = f"http://{host}:{port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+
+            def http_json(method: str, path: str, body: dict | None = None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Content-Type": "application/json"} if body is not None else {}
+                req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        raw = resp.read().decode("utf-8")
+                        return resp.status, raw, json.loads(raw)
+                except urllib.error.HTTPError as err:
+                    raw = err.read().decode("utf-8")
+                    return err.code, raw, json.loads(raw)
+
+            try:
+                code, raw_status, status_data = http_json("GET", "/media/api/bili-mall/status")
+                self.assertEqual(code, 200)
+                self.assertIs(status_data["notify_bark"], True)
+                self.assertIs(status_data["notify_telegram"], True)
+                self.assertNotIn(bark_url, raw_status)
+                self.assertNotIn(tg_token, raw_status)
+
+                code, raw_cfg, cfg_data = http_json(
+                    "POST",
+                    "/media/api/bili-mall/config",
+                    {"keywords": ["大会员", "B币"]},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(cfg_data["keywords"], ["大会员", "B币"])
+                self.assertNotIn(bark_url, raw_cfg)
+                self.assertNotIn(tg_token, raw_cfg)
+
+                state_file = cfg.cookie_file.parent / "bili_vip_state.json"
+                self.assertTrue(state_file.is_file(), "Expected bili_vip_state.json to be created")
+                mode = stat.S_IMODE(state_file.stat().st_mode)
+                self.assertEqual(mode, 0o600, f"Expected 0600 permissions on bili_vip_state.json, got {oct(mode)}")
+                state_text = state_file.read_text(encoding="utf-8")
+                self.assertEqual(json.loads(state_text).get("mall_keywords"), ["大会员", "B币"])
+                self.assertNotIn(bark_url, state_text)
+                self.assertNotIn(tg_token, state_text)
+
+                code, raw_chk1, chk1 = http_json("POST", "/media/api/bili-mall/check", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(chk1["available_count"], 1)
+                self.assertEqual(chk1["notified"], ["bark", "telegram"])
+                self.assertEqual(len(push_calls), 2)
+                self.assertNotIn(bark_url, raw_chk1)
+                self.assertNotIn(tg_token, raw_chk1)
+
+                code, raw_chk2, chk2 = http_json("POST", "/media/api/bili-mall/check", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(chk2["available_count"], 1)
+                self.assertEqual(chk2["notified"], [])
+                self.assertEqual(len(push_calls), 2, "Expected same-day deduplication to skip re-push")
+                self.assertNotIn(bark_url, raw_chk2)
+                self.assertNotIn(tg_token, raw_chk2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                st.stop()
+
+    def test_android_vscreen_script_syntax_and_dry_run(self) -> None:
+        script_path = REPO_ROOT / "tools" / "android_bili_redeem_vscreen.sh"
+        self.assertTrue(script_path.is_file(), "Expected tools/android_bili_redeem_vscreen.sh to exist")
+        clean_env = {**os.environ, "BASH_ENV": ""}
+
+        res_syntax = subprocess.run(
+            ["bash", "-n", str(script_path)],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        self.assertEqual(
+            res_syntax.returncode,
+            0,
+            f"bash -n android_bili_redeem_vscreen.sh failed:\n{res_syntax.stderr}",
+        )
+
+        res_dry = subprocess.run(
+            ["bash", str(script_path), "--dry-run", "--target-time", "now"],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        self.assertEqual(
+            res_dry.returncode,
+            0,
+            f"android_bili_redeem_vscreen.sh --dry-run failed:\n{res_dry.stdout}\n{res_dry.stderr}",
+        )
+        self.assertIn("[dry-run] No taps executed.", res_dry.stdout)
+        self.assertIn("Target time : now", res_dry.stdout)
+
+    def test_portal_and_media_integrated_contracts(self) -> None:
+        portal_html = (BACKEND_DIR / "static" / "portal.html").read_text(encoding="utf-8")
+        media_html = (BACKEND_DIR / "static" / "media.html").read_text(encoding="utf-8")
+
+        self.assertIn("/media/#vip-cd", portal_html, "portal.html must link to /media/#vip-cd")
+        self.assertIn("./api/bili-mall/", media_html, "media.html must wire ./api/bili-mall/")
+        self.assertIn("./api/quick-detect", media_html, "media.html must wire ./api/quick-detect")
+        self.assertNotIn(".innerHTML", media_html, "media.html must not use .innerHTML")
+
+
 if __name__ == "__main__":
     unittest.main()

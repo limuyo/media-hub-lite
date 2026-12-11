@@ -14,12 +14,16 @@ from adapters import (
   extract_url, format_bilibili_api_probe, format_probe_result, normalize_bilibili_url,
   parse_cookies, platform_headers, quick_detect, validate_url,
 )
-from bili_vip import BiliVipBigPointRunner, extract_bili_auth, missing_bili_auth_fields
+from bili_vip import (
+  BiliMallWatcher, BiliVipBigPointRunner, extract_bili_auth, missing_bili_auth_fields,
+  send_push_notification,
+)
 
 APP_VERSION = "1.0.0"
 _TID_RE = re.compile(r"^[a-f0-9-]{8,64}$")
 _PROG_RE = re.compile(r"\[download\]\s+(?P<p>\d+(?:\.\d+)?)%(?:.*?at\s+(?P<s>\S+))?(?:.*?ETA\s+(?P<e>\S+))?")
 _RNG_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_KW_SPLIT_RE = re.compile(r"[,，\r\n]+")
 _MAX_JSON, _MAX_CK, _SSE_KA, _CLN_INT, _CHUNK = 65536, 524288, 15.0, 60.0, 524288
 _PC_MAX, _PC_TTL, _DK_TTL, _CK_TTL, _BILI_API_TIMEOUT = 64, 120.0, 2.0, 1.0, 6.0
 
@@ -28,6 +32,20 @@ log = logging.getLogger("media-hub-lite")
 
 class _DownloadCancelled(Exception):
   pass
+
+def _parse_mall_keywords(raw: str | list[str]) -> list[str]:
+  items = [raw] if isinstance(raw, str) else list(raw or [])
+  out: list[str] = []
+  seen: set[str] = set()
+  for entry in items:
+    for part in _KW_SPLIT_RE.split(str(entry)):
+      kw = part.strip()
+      if kw and kw not in seen:
+        seen.add(kw)
+        out.append(kw)
+        if len(out) >= 20:
+          return out
+  return out
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -44,6 +62,12 @@ class AppConfig:
   max_concurrent_downloads: int = 1
   bili_sign_enabled: bool = False
   bili_sign_hour: int = 9
+  bili_mall_watch_enabled: bool = False
+  bili_mall_interval_sec: int = 300
+  bili_mall_keywords: str = ""
+  notify_bark_url: str = ""
+  notify_tg_bot_token: str = ""
+  notify_tg_chat_id: str = ""
 
   @classmethod
   def from_env(cls) -> AppConfig:
@@ -53,6 +77,11 @@ class AppConfig:
       bsh = max(0, min(23, int(g("BILI_SIGN_HOUR", "9"))))
     except ValueError:
       bsh = 9
+    bmwe = g("BILI_MALL_WATCH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    try:
+      bmis = max(60, min(3600, int(g("BILI_MALL_INTERVAL_SEC", "300"))))
+    except ValueError:
+      bmis = 300
     return cls(
       g("HOST", "0.0.0.0"), int(g("PORT", "8080")), Path(g("DATA_DIR", "/data/downloads")),
       Path(g("COOKIE_FILE", "/data/secrets/cookies.txt")), Path(g("STATIC_DIR", str(sd))),
@@ -60,6 +89,11 @@ class AppConfig:
       int(g("MAX_FILESIZE_MB", "2048")), int(g("COOLDOWN_412_SECONDS", "300")),
       max(1, min(4, int(g("MAX_CONCURRENT_DOWNLOADS", "1")))),
       bili_sign_enabled=bse, bili_sign_hour=bsh,
+      bili_mall_watch_enabled=bmwe, bili_mall_interval_sec=bmis,
+      bili_mall_keywords=g("BILI_MALL_KEYWORDS", "").strip(),
+      notify_bark_url=g("NOTIFY_BARK_URL", "").strip(),
+      notify_tg_bot_token=g("NOTIFY_TG_BOT_TOKEN", "").strip(),
+      notify_tg_chat_id=g("NOTIFY_TG_CHAT_ID", "").strip(),
     )
 
 class EventBroker:
@@ -127,6 +161,7 @@ class MediaHubApp:
     bili_api_fetcher: Callable[..., Any] | None = None,
     bili_vip_requester: Callable[..., Any] | None = None,
     bili_vip_sleep: Callable[[float], None] | None = None,
+    bili_mall_requester: Callable[..., Any] | None = None,
     start_background: bool = True,
   ) -> None:
     self.config = self._c = config or AppConfig.from_env()
@@ -134,6 +169,7 @@ class MediaHubApp:
     self._c.cookie_file.parent.mkdir(parents=True, exist_ok=True)
     self._probe_runner, self._bili_api_fetcher = probe_runner, bili_api_fetcher
     self._bili_vip_requester, self._bili_vip_sleep = bili_vip_requester, bili_vip_sleep
+    self._bili_mall_requester = bili_mall_requester
     self.broker, self._lk = EventBroker(), threading.Lock()
     self.events = self.broker
     self._tasks: dict[str, dict[str, Any]] = {}
@@ -149,6 +185,12 @@ class MediaHubApp:
     self._bili_vip_running: bool = False
     self._bili_vip_last_run: dict[str, Any] | None = None
     self._bili_vip_last_auto_date: str = ""
+    self._bili_mall_keywords: list[str] = _parse_mall_keywords(self._c.bili_mall_keywords)
+    self._bili_mall_last_check: str = ""
+    self._bili_mall_last_check_mono: float = 0.0
+    self._bili_mall_matched: list[dict[str, Any]] = []
+    self._bili_mall_error: str = ""
+    self._bili_mall_notified: set[tuple[str, str]] = set()
     self._load_bili_vip_state()
     self._stop_event, self._ws, self._cth = threading.Event(), [], None
     if start_background: self.start()
@@ -251,13 +293,24 @@ class MediaHubApp:
           self._bili_vip_last_run = self._sanitize_bili_vip_report(lr)
         if isinstance(raw.get("last_auto_date"), str):
           self._bili_vip_last_auto_date = raw["last_auto_date"]
+        if isinstance(raw.get("mall_keywords"), list):
+          self._bili_mall_keywords = _parse_mall_keywords(raw["mall_keywords"])
     except Exception:
       pass
-  def _save_bili_vip_state(self, last_run: dict[str, Any], last_auto_date: str) -> None:
+  def _save_bili_vip_state(
+    self,
+    last_run: dict[str, Any] | None,
+    last_auto_date: str,
+    mall_keywords: list[str] | None = None,
+  ) -> None:
     sf = self.config.cookie_file.parent / "bili_vip_state.json"
+    kws = list(self._bili_mall_keywords) if mall_keywords is None else list(mall_keywords)
     try:
       sf.parent.mkdir(parents=True, exist_ok=True)
-      payload = json.dumps({"last_run": last_run, "last_auto_date": last_auto_date}, ensure_ascii=False)
+      payload = json.dumps(
+        {"last_run": last_run, "last_auto_date": last_auto_date, "mall_keywords": kws},
+        ensure_ascii=False,
+      )
       fd, tmp = tempfile.mkstemp(prefix=".bili-vip-", dir=str(sf.parent)); tp = Path(tmp)
       try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(payload)
@@ -314,9 +367,10 @@ class MediaHubApp:
         if report is not None:
           self._bili_vip_last_run = report
         lad = self._bili_vip_last_auto_date
+        kws = list(self._bili_mall_keywords)
         self._bili_vip_running = False
     assert report is not None
-    self._save_bili_vip_state(report, lad)
+    self._save_bili_vip_state(report, lad, kws)
     self.events.publish("bili_vip", self.get_bili_vip_status())
     return 200, dict(report)
   def _maybe_run_scheduled_bili_vip(self) -> None:
@@ -328,6 +382,103 @@ class MediaHubApp:
       if today == self._bili_vip_last_auto_date or self._bili_vip_running: return
       self._bili_vip_last_auto_date = today
     threading.Thread(target=self.run_bili_vip_checkin, name="bili-vip-auto", daemon=True).start()
+  def get_bili_mall_status(self) -> dict[str, Any]:
+    with self._bili_vip_lock:
+      kws = list(self._bili_mall_keywords)
+      last_check = self._bili_mall_last_check
+      matched = [dict(item) for item in self._bili_mall_matched]
+      error = self._bili_mall_error
+    return {
+      "enabled": self._c.bili_mall_watch_enabled,
+      "interval_sec": self._c.bili_mall_interval_sec,
+      "keywords": kws,
+      "notify_bark": self._c.notify_bark_url.strip().startswith(("http://", "https://")),
+      "notify_telegram": bool(self._c.notify_tg_bot_token.strip() and self._c.notify_tg_chat_id.strip()),
+      "last_check": last_check,
+      "available_count": sum(1 for item in matched if item.get("available")),
+      "matched": matched,
+      "error": error,
+    }
+  def update_bili_mall_config(self, keywords_raw: str | list[str]) -> dict[str, Any]:
+    kws = _parse_mall_keywords(keywords_raw)
+    with self._bili_vip_lock:
+      self._bili_mall_keywords = kws
+      lr = self._bili_vip_last_run
+      lad = self._bili_vip_last_auto_date
+    self._save_bili_vip_state(lr, lad, kws)
+    status = self.get_bili_mall_status()
+    self.events.publish("bili_mall", status)
+    return status
+  def check_bili_mall(self, keywords_override: str | list[str] | None = None) -> tuple[int, dict[str, Any]]:
+    auth, _ = self._read_bili_auth()
+    if keywords_override is not None:
+      kws = _parse_mall_keywords(keywords_override)
+    else:
+      with self._bili_vip_lock:
+        kws = list(self._bili_mall_keywords)
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    now_mono = time.monotonic()
+    notified: list[str] = []
+    try:
+      skus = BiliMallWatcher(auth, requester=self._bili_mall_requester).fetch_skus()
+      matched = BiliMallWatcher.match_skus(skus, kws)
+    except Exception as exc:
+      with self._bili_vip_lock:
+        self._bili_mall_last_check = now_str
+        self._bili_mall_last_check_mono = now_mono
+        self._bili_mall_error = str(exc) or "大积分商城检测失败。"
+      status = self.get_bili_mall_status()
+      self.events.publish("bili_mall", status)
+      return 200, {**status, "notified": notified}
+
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    with self._bili_vip_lock:
+      self._bili_mall_notified = {entry for entry in self._bili_mall_notified if entry[0] == today}
+      new_avail: list[dict[str, Any]] = []
+      new_keys: list[tuple[str, str]] = []
+      for item in matched:
+        if item.get("available"):
+          key = (today, str(item.get("token") or item.get("title") or ""))
+          if key not in self._bili_mall_notified:
+            new_avail.append(item)
+            new_keys.append(key)
+      self._bili_mall_last_check = now_str
+      self._bili_mall_last_check_mono = now_mono
+      self._bili_mall_matched = matched
+      self._bili_mall_error = ""
+
+    has_push = (
+      self._c.notify_bark_url.strip().startswith(("http://", "https://"))
+      or bool(self._c.notify_tg_bot_token.strip() and self._c.notify_tg_chat_id.strip())
+    )
+    if new_avail and has_push:
+      title = f"B站大积分商城可兑提醒 ({len(new_avail)}件)"
+      body = "\n".join(f"{it['title']} ({it['price']}积分)" for it in new_avail[:10])
+      notified = send_push_notification(
+        title,
+        body,
+        bark_url=self._c.notify_bark_url,
+        tg_token=self._c.notify_tg_bot_token,
+        tg_chat_id=self._c.notify_tg_chat_id,
+        requester=self._bili_mall_requester,
+      )
+      if notified:
+        with self._bili_vip_lock:
+          self._bili_mall_notified.update(new_keys)
+
+    status = self.get_bili_mall_status()
+    self.events.publish("bili_mall", status)
+    return 200, {**status, "notified": notified}
+  def _maybe_run_scheduled_bili_mall(self) -> None:
+    if not self._c.bili_mall_watch_enabled: return
+    now = time.monotonic()
+    with self._bili_vip_lock:
+      if self._bili_mall_last_check_mono > 0.0 and (now - self._bili_mall_last_check_mono) < self._c.bili_mall_interval_sec:
+        return
+    try:
+      self.check_bili_mall()
+    except Exception:
+      pass
   def get_status(self) -> dict[str, Any]:
     now = time.time()
     with self._lk:
@@ -554,6 +705,7 @@ class MediaHubApp:
     while not self._stop_event.wait(_CLN_INT):
       self.cleanup_expired_files()
       self._maybe_run_scheduled_bili_vip()
+      self._maybe_run_scheduled_bili_mall()
   def cleanup_expired_files(self) -> int:
     cut, rm = time.time() - max(1, self._c.file_ttl_minutes) * 60, 0
     with self._lk:
@@ -664,6 +816,7 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
       "/media/api/cookies": lambda: self._json(200, self.app.get_cookie_status()),
       "/media/api/quick-detect": lambda: self._quick_detect(parsed.query),
       "/media/api/bili-vip/status": lambda: self._json(200, self.app.get_bili_vip_status()),
+      "/media/api/bili-mall/status": lambda: self._json(200, self.app.get_bili_mall_status()),
     }
     if fn := rt.get(p): return fn()
     if p.startswith("/media/api/files/"): return self._dl_file(p[17:].strip("/"))
@@ -679,6 +832,18 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
         b = self._rjson(_MAX_CK); return self._json(200, self.app.save_cookies(str(b.get("mode") or ""), str(b.get("content") or b.get("sessdata") or "")))
       if p == "/media/api/bili-vip/run":
         st, pl = self.app.run_bili_vip_checkin(); return self._json(st, pl)
+      if p == "/media/api/bili-mall/config":
+        b = self._rjson()
+        kw = b.get("keywords", "")
+        if not isinstance(kw, (str, list)):
+          raise ValueError("keywords 须为字符串或列表。")
+        return self._json(200, self.app.update_bili_mall_config(kw))
+      if p == "/media/api/bili-mall/check":
+        b = self._rjson()
+        kw = b.get("keywords")
+        if kw is not None and not isinstance(kw, (str, list)):
+          raise ValueError("keywords 须为字符串或列表。")
+        st, pl = self.app.check_bili_mall(kw); return self._json(st, pl)
     except ValueError as e: return self._json(400, {"ok": False, "error": str(e)} if p == "/media/api/probe" else {"error": str(e)})
     except RuntimeError as e: return self._json(502, {"ok": False, "error": str(e)})
     except OSError as e: return self._json(500, {"error": f"保存失败：{e}"})

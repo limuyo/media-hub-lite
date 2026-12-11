@@ -1,4 +1,4 @@
-"""Bilibili VIP BigPoint (大会员大积分) daily sign-in & free task runner (stdlib only)."""
+"""Bilibili VIP BigPoint (大会员大积分) daily sign-in, free task runner & mall stock watcher (stdlib only)."""
 from __future__ import annotations
 
 import datetime
@@ -181,6 +181,155 @@ class _KeepAliveClient:
             except Exception:
                 pass
         self._conns.clear()
+
+
+def send_push_notification(
+    title: str,
+    body: str,
+    *,
+    bark_url: str = "",
+    tg_token: str = "",
+    tg_chat_id: str = "",
+    requester: RequesterFn | None = None,
+    timeout: float = 8.0,
+) -> list[str]:
+    """Send optional push alerts to Bark and/or Telegram without leaking secrets."""
+    sent: list[str] = []
+    b_url = (bark_url or "").strip()
+    t_tok = (tg_token or "").strip()
+    t_cid = (tg_chat_id or "").strip()
+    use_bark = b_url.startswith(("http://", "https://"))
+    use_tg = bool(t_tok and t_cid)
+    if not use_bark and not use_tg:
+        return sent
+
+    eff_timeout = float(timeout)
+    pool: _KeepAliveClient | None = None
+    req_fn: RequesterFn
+    if requester is not None:
+        req_fn = requester
+    else:
+        pool = _KeepAliveClient(timeout=eff_timeout)
+        req_fn = pool
+
+    headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": _UA}
+    try:
+        if use_bark:
+            try:
+                payload = json.dumps({"title": str(title), "body": str(body)}, ensure_ascii=False).encode("utf-8")
+                resp = req_fn("POST", b_url, headers, payload, eff_timeout)
+                if not isinstance(resp, dict) or ("code" not in resp or _to_int(resp.get("code"), 200) in (0, 200)):
+                    sent.append("bark")
+            except Exception:
+                pass
+        if use_tg:
+            try:
+                tg_url = f"https://api.telegram.org/bot{t_tok}/sendMessage"
+                payload = json.dumps(
+                    {"chat_id": t_cid, "text": f"{title}\n{body}"}, ensure_ascii=False
+                ).encode("utf-8")
+                resp = req_fn("POST", tg_url, headers, payload, eff_timeout)
+                if not isinstance(resp, dict) or resp.get("ok") is not False:
+                    sent.append("telegram")
+            except Exception:
+                pass
+    finally:
+        if pool is not None:
+            pool.close()
+    return sent
+
+
+class BiliMallWatcher:
+    """Read-only Bilibili VIP BigPoint Mall (大积分商城) SKU stock watcher (stdlib only)."""
+
+    __slots__ = ("_auth", "_pool", "_requester", "_timeout")
+
+    def __init__(
+        self,
+        auth: dict[str, str] | None = None,
+        *,
+        requester: RequesterFn | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self._auth = {k: str(v).strip() for k, v in (auth or {}).items() if str(v).strip()}
+        self._timeout = float(timeout)
+        if requester is not None:
+            self._pool: _KeepAliveClient | None = None
+            self._requester: RequesterFn = requester
+        else:
+            self._pool = _KeepAliveClient(timeout=self._timeout)
+            self._requester = self._pool
+
+    def fetch_skus(self, page: int = 1, page_size: int = 20) -> list[dict[str, Any]]:
+        """Fetch read-only BigPoint mall SKU list and normalize stock availability."""
+        url = f"{_API}/x/vip_point/sku/list?in_review=0&pn={int(page)}&ps={int(page_size)}"
+        headers: dict[str, str] = {"User-Agent": _UA, "Referer": _REF_INDEX}
+        if self._auth:
+            cookie = "; ".join(f"{k}={self._auth[k]}" for k in AUTH_KEYS if self._auth.get(k))
+            if not cookie:
+                cookie = "; ".join(f"{k}={v}" for k, v in self._auth.items() if v)
+            if cookie:
+                headers["Cookie"] = cookie
+
+        try:
+            resp = self._requester("GET", url, headers, None, self._timeout)
+        except Exception as exc:
+            raise RuntimeError(_redact(f"{type(exc).__name__}: {exc}", self._auth)) from None
+        finally:
+            if self._pool is not None:
+                self._pool.close()
+
+        if not isinstance(resp, dict):
+            raise RuntimeError("Unexpected non-object mall response")
+        if "code" in resp and _to_int(resp.get("code"), 0) != 0:
+            msg = resp.get("message") or resp.get("msg") or resp.get("code")
+            raise RuntimeError(_redact(f"Mall API error: {msg}", self._auth))
+
+        data = resp.get("data")
+        if not isinstance(data, dict):
+            return []
+        raw_skus = data.get("skus") if isinstance(data.get("skus"), list) else data.get("list")
+        if not isinstance(raw_skus, list):
+            return []
+
+        items: list[dict[str, Any]] = []
+        for sku in raw_skus:
+            if not isinstance(sku, dict):
+                continue
+            pbtn = sku.get("purchase_button")
+            pbtn_dict = pbtn if isinstance(pbtn, dict) else {}
+            inv = sku.get("inventory")
+            inv_dict = inv if isinstance(inv, dict) else {}
+            btn_status = str(pbtn_dict.get("status") or "").strip()
+            blocked = btn_status in ("sold_out", "exchange_limit")
+            available = (not blocked) and (
+                btn_status == "available"
+                or _to_int(inv_dict.get("available_num")) > 0
+                or _to_int(inv_dict.get("status")) == 1
+            )
+            status = "available" if available else str(btn_status or "sold_out")
+            price_raw = sku.get("price")
+            if price_raw is None and isinstance(sku.get("price_info"), dict):
+                price_raw = sku["price_info"].get("price")
+            items.append(
+                {
+                    "token": str(sku.get("token") or sku.get("sku_id") or sku.get("id") or ""),
+                    "title": str(sku.get("title") or sku.get("name") or ""),
+                    "price": _to_int(price_raw),
+                    "status": status,
+                    "available": available,
+                    "next_sold_time": _to_int(sku.get("next_sold_time")),
+                }
+            )
+        return items
+
+    @staticmethod
+    def match_skus(skus: list[dict[str, Any]], keywords: list[str]) -> list[dict[str, Any]]:
+        """Filter SKUs by case-insensitive keyword substring match (empty keywords caps at 30)."""
+        kws = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+        if not kws:
+            return list(skus[:30])
+        return [s for s in skus if any(k in str(s.get("title") or "").lower() for k in kws)]
 
 
 class BiliVipBigPointRunner:
