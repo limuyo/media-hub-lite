@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,6 +29,19 @@ EXECUTABLE_FILES = [
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 SECRET_SCAN_SKIP_FILES = {"audit/check_repo.py", "tests/test_media_hub.py"}
+DRM_SCAN_SKIP_FILES = {"audit/check_repo.py", "README.md", "AGENTS.md", "LICENSE"}
+DRM_BYPASS_TOKENS = (
+    "--allow-unplayable-formats",
+    "pywidevine",
+    "mp4decrypt",
+    "widevine_cdm",
+    "playready_cdm",
+)
+DOC_BYTE_BUDGETS = {
+    "AGENTS.md": 400,
+    "README.md": 650,
+}
+MAX_COMPOSE_SERVICES = 3
 
 
 def extract_caddy_block(text: str, header_pattern: str) -> str | None:
@@ -65,6 +80,25 @@ def extract_compose_service_block(text: str, service_name: str) -> str | None:
             break
         block_lines.append(line)
     return "\n".join(block_lines)
+
+
+def list_compose_services(text: str) -> list[str]:
+    """Return top-level 2-space-indented service names defined under `services:`."""
+    match = re.search(r"(?m)^services:\s*$", text)
+    if not match:
+        return []
+    services: list[str] = []
+    for line in text[match.end() :].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if indent == 2:
+            svc_match = re.match(r"^  ([A-Za-z0-9_.-]+):\s*(?:#.*)?$", line)
+            if svc_match:
+                services.append(svc_match.group(1))
+    return services
 
 
 def check_required_files(root: Path, failures: list[str]) -> None:
@@ -123,6 +157,22 @@ def check_docker_compose(root: Path, failures: list[str]) -> None:
             failures.append("docker-compose.yml media-backend tmpfs must include /tmp")
 
 
+def check_service_footprint(root: Path, failures: list[str]) -> None:
+    """Enforce lightweight 1GB VPS footprint: docker-compose.yml defines <= 3 services."""
+    path = root / "docker-compose.yml"
+    if not path.is_file():
+        return
+    content = path.read_text(encoding="utf-8", errors="replace")
+    services = list_compose_services(content)
+    if not services:
+        failures.append("docker-compose.yml must define at least 1 service under services:")
+    elif len(services) > MAX_COMPOSE_SERVICES:
+        failures.append(
+            f"docker-compose.yml defines {len(services)} services ({', '.join(services)}); "
+            f"must be <= {MAX_COMPOSE_SERVICES} for 1GB VPS footprint"
+        )
+
+
 def check_caddyfile(root: Path, failures: list[str]) -> None:
     path = root / "Caddyfile"
     if not path.is_file():
@@ -178,6 +228,32 @@ def check_deploy_sh(root: Path, failures: list[str]) -> None:
 
     if not re.search(r"ACCESS_PASS_HASH='[^'\n]*'", content):
         failures.append("deploy.sh must write ACCESS_PASS_HASH using single-quoted ACCESS_PASS_HASH='...'")
+
+
+def check_deploy_syntax(root: Path, failures: list[str]) -> None:
+    """Validate deploy.sh syntax via `bash -n` and verify chmod 600 + chown 1000:1000."""
+    path = root / "deploy.sh"
+    if not path.is_file():
+        return
+    content = path.read_text(encoding="utf-8", errors="replace")
+
+    bash_bin = shutil.which("bash")
+    if bash_bin:
+        proc = subprocess.run(
+            [bash_bin, "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            failures.append(f"deploy.sh failed `bash -n` syntax check: {err}")
+
+    if not re.search(r"\bchmod\s+600\s+[^\n]*(?:\.env|cookies\.txt)\b", content):
+        failures.append("deploy.sh must enforce chmod 600 on .env / cookies.txt")
+
+    if not re.search(r"\bchown\b[^\n]*\b1000:1000\b", content):
+        failures.append("deploy.sh must enforce chown 1000:1000 for media-backend data/secrets")
 
 
 def check_env_example(root: Path, failures: list[str]) -> None:
@@ -249,16 +325,52 @@ def check_no_secrets(root: Path, failures: list[str]) -> None:
                 failures.append(f"Private key material found in {rel}")
 
 
+def check_no_drm_bypass(root: Path, failures: list[str]) -> None:
+    """Ensure zero DRM-circumvention flags or libraries exist in code or configs."""
+    drm_re = re.compile("|".join(re.escape(tok) for tok in DRM_BYPASS_TOKENS), re.IGNORECASE)
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root).as_posix()
+            if rel in DRM_SCAN_SKIP_FILES or rel.startswith("tests/"):
+                continue
+            try:
+                text = fpath.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+
+            match = drm_re.search(text)
+            if match:
+                failures.append(f"Prohibited DRM-circumvention token '{match.group(0)}' found in {rel}")
+
+
+def check_doc_budget(root: Path, failures: list[str]) -> None:
+    """Enforce strict byte ceilings on agent-facing markdown files."""
+    for rel, max_bytes in DOC_BYTE_BUDGETS.items():
+        path = root / rel
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        if size > max_bytes:
+            failures.append(f"{rel} exceeds doc byte budget: {size} bytes > {max_bytes} bytes")
+
+
 def run_audit(root: Path) -> list[str]:
     failures: list[str] = []
     check_required_files(root, failures)
     check_executables(root, failures)
     check_docker_compose(root, failures)
+    check_service_footprint(root, failures)
     check_caddyfile(root, failures)
     check_deploy_sh(root, failures)
+    check_deploy_syntax(root, failures)
     check_env_example(root, failures)
     check_frontend_html(root, failures)
     check_no_secrets(root, failures)
+    check_no_drm_bypass(root, failures)
+    check_doc_budget(root, failures)
     return failures
 
 

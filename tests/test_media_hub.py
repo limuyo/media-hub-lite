@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -449,6 +450,72 @@ class TestAppHTTP(unittest.TestCase):
         self.assertEqual(first.get("title"), "Cached Video")
         self.assertEqual(second.get("title"), "Cached Video")
 
+    def test_quick_detect_http_bilibili_tomato_generic_and_ssrf(self) -> None:
+        bili_q = urllib.parse.quote(
+            "https://www.bilibili.com/video/BV1xx411c7mD/?p=3&spm_id_from=333.1007&vd_source=abc123",
+            safe="",
+        )
+        status, _, body = self._request("GET", f"/media/api/quick-detect?q={bili_q}")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(body),
+            {
+                "ok": True,
+                "platform": "bilibili",
+                "platform_label": "哔哩哔哩 Bilibili",
+                "normalized_url": "https://www.bilibili.com/video/BV1xx411c7mD?p=3",
+                "book_id": None,
+                "page": 3,
+                "redirect_url": None,
+            },
+        )
+
+        status, _, body = self._request("GET", "/media/api/quick-detect?q=7143038691944959011")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(body),
+            {
+                "ok": True,
+                "platform": "tomato",
+                "platform_label": "番茄小说 Tomato",
+                "normalized_url": "https://fanqienovel.com/page/7143038691944959011",
+                "book_id": "7143038691944959011",
+                "page": None,
+                "redirect_url": "/tomato/",
+            },
+        )
+
+        generic_q = urllib.parse.quote("https://vimeo.com/123456789", safe="")
+        status, _, body = self._request("GET", f"/media/api/quick-detect?q={generic_q}")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(body),
+            {
+                "ok": True,
+                "platform": "generic",
+                "platform_label": "全网通用 / Generic",
+                "normalized_url": "https://vimeo.com/123456789",
+                "book_id": None,
+                "page": None,
+                "redirect_url": None,
+            },
+        )
+
+        for bad_path in (
+            "/media/api/quick-detect",
+            "/media/api/quick-detect?q=",
+            "/media/api/quick-detect?q=" + urllib.parse.quote("http://127.0.0.1/admin", safe=""),
+            "/media/api/quick-detect?q=" + urllib.parse.quote("http://localhost:8080", safe=""),
+            "/media/api/quick-detect?q=" + urllib.parse.quote("http://169.254.169.254/latest/meta-data/", safe=""),
+            "/media/api/quick-detect?q=" + urllib.parse.quote("file:///etc/passwd", safe=""),
+        ):
+            with self.subTest(bad_path=bad_path):
+                status, _, body = self._request("GET", bad_path)
+                self.assertEqual(status, 400)
+                payload = json.loads(body)
+                self.assertIs(payload.get("ok"), False)
+                self.assertTrue(payload.get("error"))
+
 
 class TestRepoHygiene(unittest.TestCase):
     def test_frontend_sse_and_disk_free_mb_contracts(self) -> None:
@@ -482,6 +549,157 @@ class TestRepoHygiene(unittest.TestCase):
         res = subprocess.run([sys.executable, str(audit_script)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"audit/check_repo.py failed:\n{res.stdout}\n{res.stderr}")
 
+
+
+class TestBilibiliAndTomatoOptimizations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.adapters = _import_backend_module("adapters")
+        cls.app = _import_backend_module("app")
+
+    def test_bare_bv_and_av_extraction_and_normalization(self) -> None:
+        self.assertEqual(
+            self.adapters.extract_url("BV1xx411c7mD"),
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        )
+        self.assertEqual(
+            self.adapters.extract_url("av170001"),
+            "https://www.bilibili.com/video/av170001",
+        )
+        norm = self.adapters.normalize_bilibili_url(
+            "https://www.bilibili.com/video/BV1xx411c7mD/?p=3&spm_id_from=333.1007&vd_source=abc123"
+        )
+        self.assertEqual(norm, "https://www.bilibili.com/video/BV1xx411c7mD?p=3")
+        self.assertEqual(self.adapters.extract_bilibili_id(norm), ("bvid", "BV1xx411c7mD", 3))
+
+    def test_bilibili_fast_api_probe_and_cache_dedup(self) -> None:
+        calls = 0
+
+        def fake_bili_api(kind: str, ident: str, _sessdata):
+            nonlocal calls
+            calls += 1
+            return {
+                "code": 0,
+                "data": {
+                    "bvid": ident if kind == "bvid" else "BV1xx411c7mD",
+                    "title": "B站极速测试视频",
+                    "owner": {"name": "UP测试君"},
+                    "duration": 185,
+                    "pic": "https://i0.hdslb.com/bfs/archive/test.jpg",
+                    "pages": [
+                        {"page": 1, "part": "第一话", "duration": 90},
+                        {"page": 2, "part": "第二话", "duration": 95},
+                    ],
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self.app.AppConfig(
+                data_dir=Path(td) / "dl",
+                cookie_file=Path(td) / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+            )
+            st = self.app.MediaHubApp(cfg, bili_api_fetcher=fake_bili_api, start_background=False)
+            r1 = st.probe_url("https://www.bilibili.com/video/BV1xx411c7mD/?p=2&spm_id_from=111")
+            r2 = st.probe_url("https://www.bilibili.com/video/BV1xx411c7mD?p=2&vd_source=zzz")
+            self.assertEqual(calls, 1)
+            self.assertEqual(r1["fast_path"], "bilibili_api")
+            self.assertEqual(r1["current_page"], 2)
+            self.assertEqual(len(r1["pages"]), 2)
+            self.assertEqual(r2["title"], "B站极速测试视频")
+
+    def test_tomato_novel_zero_latency_detection_and_enqueue_redirect(self) -> None:
+        res_id = self.adapters.detect_tomato_book("7143038691944959011")
+        self.assertIsNotNone(res_id)
+        self.assertEqual(res_id["platform"], "tomato")
+        self.assertEqual(res_id["book_id"], "7143038691944959011")
+        self.assertEqual(res_id["redirect_url"], "/tomato/")
+
+        res_url = self.adapters.detect_tomato_book("https://fanqienovel.com/page/7143038691944959011")
+        self.assertIsNotNone(res_url)
+        self.assertEqual(res_url["book_id"], "7143038691944959011")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self.app.AppConfig(
+                data_dir=Path(td) / "dl",
+                cookie_file=Path(td) / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+            )
+            st = self.app.MediaHubApp(cfg, start_background=False)
+            pr = st.probe_url("7143038691944959011")
+            self.assertEqual(pr["fast_path"], "tomato_direct")
+            self.assertEqual(pr["action"], "open_tomato")
+            code, body = st.enqueue_task("https://fanqienovel.com/page/7143038691944959011", "best")
+            self.assertEqual(code, 400)
+            self.assertEqual(body["redirect_url"], "/tomato/")
+
+    def test_quick_detect_pure_offline_helper(self) -> None:
+        with mock.patch("socket.getaddrinfo", side_effect=AssertionError("network call forbidden")), \
+             mock.patch("urllib.request.urlopen", side_effect=AssertionError("network call forbidden")):
+            self.assertEqual(
+                self.adapters.quick_detect("7143038691944959011"),
+                {
+                    "ok": True,
+                    "platform": "tomato",
+                    "platform_label": "番茄小说 Tomato",
+                    "normalized_url": "https://fanqienovel.com/page/7143038691944959011",
+                    "book_id": "7143038691944959011",
+                    "page": None,
+                    "redirect_url": "/tomato/",
+                },
+            )
+            self.assertEqual(
+                self.adapters.quick_detect("https://changdunovel.com/share?book_id=7143038691944959011"),
+                {
+                    "ok": True,
+                    "platform": "tomato",
+                    "platform_label": "番茄小说 Tomato",
+                    "normalized_url": "https://fanqienovel.com/page/7143038691944959011",
+                    "book_id": "7143038691944959011",
+                    "page": None,
+                    "redirect_url": "/tomato/",
+                },
+            )
+            self.assertEqual(
+                self.adapters.quick_detect("BV1xx411c7mD?p=4"),
+                {
+                    "ok": True,
+                    "platform": "bilibili",
+                    "platform_label": "哔哩哔哩 Bilibili",
+                    "normalized_url": "https://www.bilibili.com/video/BV1xx411c7mD?p=4",
+                    "book_id": None,
+                    "page": 4,
+                    "redirect_url": None,
+                },
+            )
+            self.assertEqual(
+                self.adapters.quick_detect("av170001"),
+                {
+                    "ok": True,
+                    "platform": "bilibili",
+                    "platform_label": "哔哩哔哩 Bilibili",
+                    "normalized_url": "https://www.bilibili.com/video/av170001",
+                    "book_id": None,
+                    "page": 1,
+                    "redirect_url": None,
+                },
+            )
+            self.assertEqual(
+                self.adapters.quick_detect("https://vimeo.com/123456789"),
+                {
+                    "ok": True,
+                    "platform": "generic",
+                    "platform_label": "全网通用 / Generic",
+                    "normalized_url": "https://vimeo.com/123456789",
+                    "book_id": None,
+                    "page": None,
+                    "redirect_url": None,
+                },
+            )
+            for bad in ("", "   ", "not-a-url", "file:///etc/passwd", "http://127.0.0.1", "http://localhost", "http://169.254.169.254"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        self.adapters.quick_detect(bad)
 
 if __name__ == "__main__":
     unittest.main()

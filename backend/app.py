@@ -1,14 +1,18 @@
-import json, logging, mimetypes, os, queue, re, shutil, signal, subprocess, tempfile, threading, time, uuid
+from __future__ import annotations
+
+import json, logging, mimetypes, os, queue, re, shutil, signal, subprocess, tempfile, threading, time, urllib.request, uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlsplit
 
 from adapters import (
-  SUPPORTED_PLATFORMS, SUPPORTED_QUALITIES, build_ytdlp_args, build_ytdlp_opts,
-  classify_error, detect_platform, extract_url, format_probe_result,
-  parse_cookies, platform_headers, validate_url,
+  DESKTOP_USER_AGENT, SUPPORTED_PLATFORMS, SUPPORTED_QUALITIES, build_ytdlp_args, build_ytdlp_opts,
+  classify_error, detect_platform, detect_tomato_book, extract_bilibili_id, extract_sessdata,
+  extract_url, format_bilibili_api_probe, format_probe_result, normalize_bilibili_url,
+  parse_cookies, platform_headers, quick_detect, validate_url,
 )
 
 APP_VERSION = "1.0.0"
@@ -16,7 +20,7 @@ _TID_RE = re.compile(r"^[a-f0-9-]{8,64}$")
 _PROG_RE = re.compile(r"\[download\]\s+(?P<p>\d+(?:\.\d+)?)%(?:.*?at\s+(?P<s>\S+))?(?:.*?ETA\s+(?P<e>\S+))?")
 _RNG_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _MAX_JSON, _MAX_CK, _SSE_KA, _CLN_INT, _CHUNK = 65536, 524288, 15.0, 60.0, 524288
-_PC_MAX, _PC_TTL, _DK_TTL = 64, 120.0, 2.0
+_PC_MAX, _PC_TTL, _DK_TTL, _BILI_API_TIMEOUT = 64, 120.0, 2.0, 6.0
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("media-hub-lite")
@@ -39,7 +43,7 @@ class AppConfig:
   max_concurrent_downloads: int = 2
 
   @classmethod
-  def from_env(cls):
+  def from_env(cls) -> AppConfig:
     g, sd = os.environ.get, Path(__file__).resolve().parent / "static"
     return cls(
       g("HOST", "0.0.0.0"), int(g("PORT", "8080")), Path(g("DATA_DIR", "/data/downloads")),
@@ -50,14 +54,15 @@ class AppConfig:
     )
 
 class EventBroker:
-  def __init__(self): self._lk, self._subs = threading.Lock(), set()
-  def subscribe(self):
-    q = queue.Queue(maxsize=64)
+  def __init__(self) -> None:
+    self._lk, self._subs = threading.Lock(), set()
+  def subscribe(self) -> queue.Queue[str]:
+    q: queue.Queue[str] = queue.Queue(maxsize=64)
     with self._lk: self._subs.add(q)
     return q
-  def unsubscribe(self, q):
+  def unsubscribe(self, q: queue.Queue[str]) -> None:
     with self._lk: self._subs.discard(q)
-  def publish(self, ev, pl):
+  def publish(self, ev: str, pl: dict[str, Any]) -> None:
     f = f"event: {ev}\ndata: {json.dumps(pl, ensure_ascii=False)}\n\n"
     with self._lk: subs = list(self._subs)
     for q in subs:
@@ -66,29 +71,29 @@ class EventBroker:
         try: q.get_nowait(); q.put_nowait(f)
         except queue.Empty: pass
 
-def _safe_child(base, *parts):
+def _safe_child(base: Path, *parts: str) -> Path:
   b = base.resolve(); t = b.joinpath(*parts).resolve()
   if not t.is_relative_to(b): raise ValueError("非法路径。")
   return t
 
-def _disp(name):
+def _disp(name: str) -> str:
   st, ex = os.path.splitext(name)
   s = re.sub(r"[^A-Za-z0-9._-]+", "_", st).strip("._-") or "media"
   return f'attachment; filename="{s[:80]}{re.sub(r"[^A-Za-z0-9.]+", "", ex)[:12]}"; filename*=UTF-8\'\'{quote(name, safe="")}'
 
-def _fmt_spd(bps):
+def _fmt_spd(bps: float | None) -> str:
   if not bps or bps <= 0: return ""
   for u in ("B/s", "KiB/s", "MiB/s", "GiB/s"):
     if bps < 1024 or u == "GiB/s": return f"{bps:.1f}{u}"
     bps /= 1024
   return ""
 
-def _fmt_eta(secs):
+def _fmt_eta(secs: float | None) -> str:
   if secs is None or secs < 0: return ""
   m, s = divmod(int(secs), 60); h, m = divmod(m, 60)
   return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
-def _parse_range(hdr, size):
+def _parse_range(hdr: str, size: int) -> tuple[int, int] | None:
   m = _RNG_RE.match(hdr.strip())
   if not m or size <= 0 or m.groups() == ("", ""): return None
   ss, es = m.groups()
@@ -97,23 +102,44 @@ def _parse_range(hdr, size):
   s, e = int(ss), int(es) if es else size - 1
   return (s, min(e, size - 1)) if s < size and e >= s else None
 
+def _fetch_bili_api(kind: str, val: str, sessdata: str | None = None) -> dict[str, Any]:
+  hdrs = {"Referer": "https://www.bilibili.com/", "User-Agent": DESKTOP_USER_AGENT}
+  if sessdata: hdrs["Cookie"] = f"SESSDATA={sessdata}"
+  req = urllib.request.Request(f"https://api.bilibili.com/x/web-interface/view?{kind}={quote(val, safe='')}", headers=hdrs)
+  with urllib.request.urlopen(req, timeout=_BILI_API_TIMEOUT) as resp:
+    return json.loads(resp.read().decode("utf-8"))
+
 class MediaHubApp:
-  def __init__(self, config=None, *, probe_runner=None, start_background=True):
+  def __init__(
+    self,
+    config: AppConfig | None = None,
+    *,
+    probe_runner: Callable[[list[str], int], tuple[int, str, str]] | None = None,
+    bili_api_fetcher: Callable[..., Any] | None = None,
+    start_background: bool = True,
+  ) -> None:
     self.config = self._c = config or AppConfig.from_env()
     self._c.data_dir.mkdir(parents=True, exist_ok=True)
     self._c.cookie_file.parent.mkdir(parents=True, exist_ok=True)
-    self._probe_runner, self.broker, self._lk = probe_runner, EventBroker(), threading.Lock()
-    self._tasks, self._procs, self._cancels, self._task_files = {}, {}, {}, {}
-    self._q, self._cd, self._ver, self._dk = queue.Queue(), 0.0, None, (0.0, 0)
-    self._pc, self._sc, self._stop_event, self._ws, self._cth = OrderedDict(), {}, threading.Event(), [], None
+    self._probe_runner, self._bili_api_fetcher = probe_runner, bili_api_fetcher
+    self.broker, self._lk = EventBroker(), threading.Lock()
+    self._tasks: dict[str, dict[str, Any]] = {}
+    self._procs: dict[str, subprocess.Popen[str]] = {}
+    self._cancels: dict[str, threading.Event] = {}
+    self._task_files: dict[str, Path] = {}
+    self._q: queue.Queue[str | None] = queue.Queue()
+    self._cd, self._ver, self._dk = 0.0, None, (0.0, 0)
+    self._pc: OrderedDict[tuple[str, float], tuple[float, dict[str, Any]]] = OrderedDict()
+    self._sc: dict[Path, tuple[int, bytes, str, str]] = {}
+    self._stop_event, self._ws, self._cth = threading.Event(), [], None
     if start_background: self.start()
-  def start(self):
+  def start(self) -> None:
     self._ws = [t for t in self._ws if t.is_alive()]
     for i in range(len(self._ws), max(1, min(4, self._c.max_concurrent_downloads))):
       t = threading.Thread(target=self._wloop, name=f"w-{i}", daemon=True); t.start(); self._ws.append(t)
     if not (self._cth and self._cth.is_alive()):
       self._cth = threading.Thread(target=self._cloop, name="ttl", daemon=True); self._cth.start()
-  def stop(self):
+  def stop(self) -> None:
     self._stop_event.set()
     for _ in range(max(1, len(self._ws))): self._q.put(None)
     with self._lk: procs, evs = list(self._procs.values()), list(self._cancels.values())
@@ -124,7 +150,7 @@ class MediaHubApp:
     for t in self._ws:
       if t.is_alive(): t.join(timeout=3.0)
     if self._cth and self._cth.is_alive(): self._cth.join(timeout=2.0)
-  def get_ytdlp_version(self):
+  def get_ytdlp_version(self) -> str:
     if self._ver is not None: return self._ver
     if self._c.ytdlp_bin == "yt-dlp":
       try:
@@ -137,21 +163,21 @@ class MediaHubApp:
       self._ver = lns[0] if r.returncode == 0 and lns else "unknown"
     except (OSError, subprocess.SubprocessError): self._ver = "unavailable"
     return self._ver
-  def get_free_mb(self):
+  def get_free_mb(self) -> int:
     now = time.monotonic()
     if self._dk[0] > 0.0 and now - self._dk[0] < _DK_TTL: return self._dk[1]
     try: mb = int(shutil.disk_usage(self._c.data_dir).free // 1048576)
     except OSError: mb = 0
     self._dk = (now, mb); return mb
-  def get_cooldown_remaining(self):
+  def get_cooldown_remaining(self) -> int:
     with self._lk: return max(0, int(self._cd - time.time()))
-  def get_cookie_status(self):
+  def get_cookie_status(self) -> dict[str, Any]:
     try:
       if self._c.cookie_file.is_file() and (st := self._c.cookie_file.stat()).st_size > 0:
         return dict(configured=True, size=st.st_size, updated_at=st.st_mtime)
     except OSError: pass
     return dict(configured=False, size=0, updated_at=None)
-  def save_cookies(self, mode, content):
+  def save_cookies(self, mode: str, content: str) -> dict[str, Any]:
     data, cf = parse_cookies(mode, content), self._c.cookie_file
     cf.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".ck-", dir=str(cf.parent)); tp = Path(tmp)
@@ -160,21 +186,47 @@ class MediaHubApp:
       os.chmod(tp, 0o600); os.replace(tp, cf); os.chmod(cf, 0o600)
     except Exception: tp.unlink(missing_ok=True); raise
     return {"ok": True, **self.get_cookie_status()}
-  def delete_cookies(self):
+  def delete_cookies(self) -> dict[str, Any]:
     try: self._c.cookie_file.unlink(missing_ok=True)
     except OSError as e: raise RuntimeError(f"删除失败：{e}") from e
     return dict(ok=True, configured=False, size=0, updated_at=None)
-  def get_status(self):
+  def get_status(self) -> dict[str, Any]:
     now = time.time()
     with self._lk:
       act = sum(1 for t in self._tasks.values() if t["status"] in ("queued", "running"))
       cd = max(0, int(self._cd - now))
     return dict(version=APP_VERSION, ytdlp_version=self.get_ytdlp_version(), free_mb=self.get_free_mb(), active_tasks=act, has_cookies=self.get_cookie_status()["configured"], cooldown_remaining=cd, platforms=SUPPORTED_PLATFORMS)
-  def list_tasks(self):
+  def list_tasks(self) -> list[dict[str, Any]]:
     with self._lk: return sorted((dict(t) for t in self._tasks.values()), key=lambda x: x["created_at"], reverse=True)
-  def probe_url(self, raw_url):
+  def _cache_probe(self, key: tuple[str, float], res: dict[str, Any]) -> dict[str, Any]:
+    with self._lk:
+      self._pc[key] = (time.monotonic() + _PC_TTL, res); self._pc.move_to_end(key)
+      while len(self._pc) > _PC_MAX: self._pc.popitem(last=False)
+    return dict(res)
+  def _probe_bili_fast(self, url: str, label: str, ck_configured: bool) -> dict[str, Any] | None:
+    if self._bili_api_fetcher is None and self._probe_runner is not None:
+      return None
+    bili_id = extract_bilibili_id(url)
+    if bili_id is None:
+      return None
+    kind, val, page_num = bili_id
+    sessdata = extract_sessdata(self._c.cookie_file) if ck_configured else None
+    fetcher = self._bili_api_fetcher or _fetch_bili_api
+    try:
+      raw = fetcher(kind, val, sessdata)
+      payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except Exception:
+      return None
+    if isinstance(payload, dict) and payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+      return dict(format_bilibili_api_probe(url, label, payload["data"], page_num))
+    return None
+  def probe_url(self, raw_url: str) -> dict[str, Any]:
+    if tomato := detect_tomato_book(raw_url):
+      return dict(tomato)
     url = validate_url(extract_url(raw_url))
     pid, label = detect_platform(url)
+    if pid == "bilibili":
+      url = normalize_bilibili_url(url)
     ck = self.get_cookie_status()
     key, now = (url, float(ck["updated_at"] or 0.0)), time.monotonic()
     with self._lk:
@@ -182,11 +234,14 @@ class MediaHubApp:
         self._pc.move_to_end(key); return dict(hit[1])
       self._pc.pop(key, None)
 
+    if pid == "bilibili" and (fast_res := self._probe_bili_fast(url, label, bool(ck["configured"]))) is not None:
+      return self._cache_probe(key, fast_res)
+
     hdrs, info, err, c = platform_headers(pid), None, None, self._c
     if self._probe_runner is None and c.ytdlp_bin == "yt-dlp":
       try:
         import yt_dlp
-        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 20}
+        opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 20}
         if hdrs: opts["http_headers"] = hdrs
         if ck["configured"]: opts["cookiefile"] = str(c.cookie_file)
         try:
@@ -212,15 +267,20 @@ class MediaHubApp:
     if err is not None:
       if pid == "bilibili" and "412" in err: self._trig_412()
       raise RuntimeError(classify_error(err, pid))
-    res = format_probe_result(url, pid, label, info or {})
-    with self._lk:
-      self._pc[key] = (time.monotonic() + _PC_TTL, res); self._pc.move_to_end(key)
-      while len(self._pc) > _PC_MAX: self._pc.popitem(last=False)
-    return dict(res)
-  def enqueue_task(self, raw_url, quality="best"):
+    return self._cache_probe(key, dict(format_probe_result(url, pid, label, info or {})))
+  def enqueue_task(self, raw_url: str, quality: str = "best") -> tuple[int, dict[str, Any]]:
+    if tomato := detect_tomato_book(raw_url):
+      return 400, {
+        "error": "检测到番茄小说链接/书号，请点击前往 /tomato/ 专用 EPUB 下载器。",
+        "platform": "tomato",
+        "book_id": tomato["book_id"],
+        "redirect_url": "/tomato/",
+      }
     url = validate_url(extract_url(raw_url))
     if quality not in SUPPORTED_QUALITIES: raise ValueError(f"不支持清晰度：{quality}")
     pid, label = detect_platform(url)
+    if pid == "bilibili":
+      url = normalize_bilibili_url(url)
     if (mb := self.get_free_mb()) < self._c.min_free_mb: return 507, {"error": f"空间不足({mb}MB)。"}
     if pid == "bilibili" and (rem := self.get_cooldown_remaining()) > 0: return 429, {"error": f"B站冷却中({rem}s)。", "cooldown_remaining": rem}
     now, tid = time.time(), uuid.uuid4().hex
@@ -228,7 +288,7 @@ class MediaHubApp:
     with self._lk: self._tasks[tid] = t
     self._q.put(tid); self.broker.publish("task_update", {"task": dict(t)})
     return 202, {"task": dict(t)}
-  def delete_task(self, tid):
+  def delete_task(self, tid: str) -> bool:
     if not _TID_RE.match(tid): return False
     with self._lk:
       if (t := self._tasks.pop(tid, None)) is None: return False
@@ -243,7 +303,7 @@ class MediaHubApp:
         except OSError: pass
     self._rm_dir(tid); self.broker.publish("snapshot", {"tasks": self.list_tasks()})
     return True
-  def get_download_file(self, tid):
+  def get_download_file(self, tid: str) -> tuple[Path, str] | None:
     if not _TID_RE.match(tid): return None
     with self._lk:
       t, fp = self._tasks.get(tid), self._task_files.get(tid)
@@ -254,7 +314,7 @@ class MediaHubApp:
       if r.is_relative_to(self._c.data_dir.resolve()) and r.is_file(): return r, fn
     except OSError: pass
     return None
-  def get_static_entry(self, target):
+  def get_static_entry(self, target: Path) -> tuple[bytes, str, str]:
     st = target.stat()
     if (c := self._sc.get(target)) and c[0] == st.st_mtime_ns: return c[1], c[2], c[3]
     data, etag = target.read_bytes(), f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
@@ -262,18 +322,18 @@ class MediaHubApp:
     if ct.startswith("text/") or ct in ("application/javascript", "application/json"): ct += "; charset=utf-8"
     self._sc[target] = (st.st_mtime_ns, data, etag, ct)
     return data, etag, ct
-  def _trig_412(self):
+  def _trig_412(self) -> None:
     with self._lk: self._cd = time.time() + self._c.cooldown_412_seconds
-  def _rm_dir(self, tid):
+  def _rm_dir(self, tid: str) -> None:
     try:
       if (d := _safe_child(self._c.data_dir, tid)).exists(): shutil.rmtree(d, ignore_errors=True)
     except ValueError: pass
-  def _upd(self, tid, *, pub=True, **kw):
+  def _upd(self, tid: str, *, pub: bool = True, **kw: Any) -> None:
     with self._lk:
       if (t := self._tasks.get(tid)) is None: return
       t.update(kw); t["updated_at"] = time.time(); snap = dict(t)
     if pub: self.broker.publish("task_update", {"task": snap})
-  def _wloop(self):
+  def _wloop(self) -> None:
     while not self._stop_event.is_set():
       try: tid = self._q.get(timeout=0.5)
       except queue.Empty: continue
@@ -283,7 +343,7 @@ class MediaHubApp:
         if not t or t["status"] != "queued": continue
         url, q, plat = t["url"], t["quality"], t["platform"]
       self._run_dl(tid, url, q, plat)
-  def _run_dl(self, tid, url, quality, plat):
+  def _run_dl(self, tid: str, url: str, quality: str, plat: str) -> None:
     try: tdir = _safe_child(self._c.data_dir, tid); tdir.mkdir(parents=True, exist_ok=True)
     except (ValueError, OSError) as e: return self._upd(tid, status="error", error=f"目录失败：{e}")
     tmpl, ck = str(tdir / "%(title).120s.%(ext)s"), (str(self._c.cookie_file) if self.get_cookie_status()["configured"] else None)
@@ -300,7 +360,7 @@ class MediaHubApp:
     m = max(files, key=lambda p: p.stat().st_size)
     with self._lk: self._task_files[tid] = m
     self._upd(tid, status="done", progress=100.0, speed="", eta="", title=m.stem, filename=m.name, filesize=m.stat().st_size, completed_at=time.time(), download_url=f"/media/api/files/{tid}")
-  def _dl_in(self, tid, url, quality, tmpl, ck):
+  def _dl_in(self, tid: str, url: str, quality: str, tmpl: str, ck: str | None) -> str | None:
     if self._c.ytdlp_bin != "yt-dlp": return None
     try: import yt_dlp
     except ImportError: return None
@@ -309,7 +369,7 @@ class MediaHubApp:
       if tid not in self._tasks: return ""
       self._cancels[tid] = ev
 
-    def _hook(d):
+    def _hook(d: dict[str, Any]) -> None:
       if ev.is_set() or self._stop_event.is_set(): raise _DownloadCancelled()
       st, now = str(d.get("status") or ""), time.monotonic()
       if st == "finished" and tr[1] != "finished":
@@ -327,14 +387,16 @@ class MediaHubApp:
     except Exception as e: return str(e) or "download failed"
     finally:
       with self._lk: self._cancels.pop(tid, None)
-  def _dl_sub(self, tid, url, quality, tmpl, ck):
+  def _dl_sub(self, tid: str, url: str, quality: str, tmpl: str, ck: str | None) -> str:
     try: proc = subprocess.Popen([self._c.ytdlp_bin, *build_ytdlp_args(url, quality, tmpl, ck, self._c.max_filesize_mb)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     except OSError as e: return f"ERROR: 启动失败：{e}"
     with self._lk:
       if tid not in self._tasks: proc.terminate(); return ""
       self._procs[tid] = proc
-    lns, lp = [], 0.0
+    lns: list[str] = []
+    lp = 0.0
     try:
+      assert proc.stdout is not None
       for raw in proc.stdout:
         if not (ln := raw.strip()): continue
         lns = (lns + [ln])[-120:] if len(lns) >= 200 else lns + [ln]
@@ -347,9 +409,9 @@ class MediaHubApp:
     finally:
       with self._lk: self._procs.pop(tid, None)
     return "" if rc == 0 else ("\n".join(lns) or f"exit {rc}")
-  def _cloop(self):
+  def _cloop(self) -> None:
     while not self._stop_event.wait(_CLN_INT): self.cleanup_expired_files()
-  def cleanup_expired_files(self):
+  def cleanup_expired_files(self) -> int:
     cut, rm = time.time() - max(1, self._c.file_ttl_minutes) * 60, 0
     with self._lk:
       exp = [tid for tid, t in self._tasks.items() if t["status"] in ("done", "error") and (t.get("completed_at") or t.get("updated_at") or t["created_at"]) < cut]
@@ -366,21 +428,27 @@ class MediaHubApp:
 
 class MediaHubHTTPServer(ThreadingHTTPServer):
   daemon_threads, allow_reuse_address = True, True
-  def __init__(self, addr, handler, app_state): self.app_state = app_state; super().__init__(addr, handler)
+  def __init__(self, addr: tuple[str, int], handler: type[BaseHTTPRequestHandler], app_state: MediaHubApp) -> None:
+    self.app_state = app_state
+    super().__init__(addr, handler)
 
 class MediaHubRequestHandler(BaseHTTPRequestHandler):
   protocol_version = "HTTP/1.1"
-  def log_message(self, fmt, *args): log.info("%s - %s", self.address_string(), fmt % args)
+  def log_message(self, fmt: str, *args: Any) -> None:
+    log.info("%s - %s", self.address_string(), fmt % args)
   @property
-  def app(self): return self.server.app_state
-  def _send(self, st, hdrs, body=b""):
+  def app(self) -> MediaHubApp:
+    return self.server.app_state  # type: ignore[attr-defined]
+  def _send(self, st: int, hdrs: dict[str, str], body: bytes = b"") -> None:
     self.send_response(st)
     for k, v in hdrs.items(): self.send_header(k, v)
     self.send_header("Content-Length", str(len(body))); self.end_headers()
     if body: self.wfile.write(body)
-  def _json(self, st, pl): self._send(st, {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"}, json.dumps(pl, ensure_ascii=False).encode())
-  def _send_416(self, size): self._send(416, {"Content-Range": f"bytes */{size}"})
-  def _rjson(self, max_b=_MAX_JSON):
+  def _json(self, st: int, pl: dict[str, Any]) -> None:
+    self._send(st, {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"}, json.dumps(pl, ensure_ascii=False).encode())
+  def _send_416(self, size: int) -> None:
+    self._send(416, {"Content-Range": f"bytes */{size}"})
+  def _rjson(self, max_b: int = _MAX_JSON) -> dict[str, Any]:
     if not (hdr := self.headers.get("Content-Length")): return {}
     try: n = int(hdr)
     except ValueError as e: raise ValueError("无效长度。") from e
@@ -390,7 +458,7 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
     except (UnicodeDecodeError, json.JSONDecodeError) as e: raise ValueError("无效 JSON。") from e
     if not isinstance(d, dict): raise ValueError("须为 JSON 对象。")
     return d
-  def _static(self, rel):
+  def _static(self, rel: str) -> None:
     try: t = _safe_child(self.app.config.static_dir, rel)
     except ValueError: return self._json(403, {"error": "禁止访问"})
     if not t.is_file(): return self._json(404, {"error": "资源不存在"})
@@ -398,7 +466,7 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
     if (inm := (self.headers.get("If-None-Match") or "").strip()) and inm in (etag, f"W/{etag}"):
       return self._send(304, {"ETag": etag, "Cache-Control": "no-cache"})
     self._send(200, {"Content-Type": ct, "ETag": etag, "Cache-Control": "no-cache"}, data)
-  def _sse(self):
+  def _sse(self) -> None:
     self.send_response(200)
     for k, v in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache"), ("Connection", "keep-alive"), ("X-Accel-Buffering", "no")): self.send_header(k, v)
     self.end_headers(); q = self.app.broker.subscribe()
@@ -410,7 +478,7 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
     except OSError: pass
     finally: self.app.broker.unsubscribe(q)
-  def _dl_file(self, tid):
+  def _dl_file(self, tid: str) -> None:
     if not (found := self.app.get_download_file(tid)): return self._json(404, {"error": "文件不存在或已过期"})
     fp, fn = found; size = fp.stat().st_size; st, s, e = 200, 0, size - 1
     if rng := self.headers.get("Range"):
@@ -428,14 +496,21 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
         fh.seek(s); rem = ln
         while rem > 0 and (ch := fh.read(min(_CHUNK, rem))): self.wfile.write(ch); rem -= len(ch)
     except OSError: pass
-  def do_GET(self):
-    p = urlsplit(self.path).path
-    rt = {"/": lambda: self._static("portal.html"), "/media": lambda: self._send(302, {"Location": "/media/"}), "/media/": lambda: self._static("media.html"), "/healthz": lambda: self._json(200, {"status": "ok", "version": APP_VERSION}), "/media/api/status": lambda: self._json(200, self.app.get_status()), "/media/api/tasks": lambda: self._json(200, {"tasks": self.app.list_tasks()}), "/media/api/events": self._sse, "/media/api/cookies": lambda: self._json(200, self.app.get_cookie_status())}
+  def _quick_detect(self, query: str) -> None:
+    q = (parse_qs(query, keep_blank_values=True).get("q") or [""])[0]
+    try:
+      self._json(200, dict(quick_detect(q)))
+    except ValueError as e:
+      self._json(400, {"ok": False, "error": str(e)})
+  def do_GET(self) -> None:
+    parsed = urlsplit(self.path)
+    p = parsed.path
+    rt = {"/": lambda: self._static("portal.html"), "/media": lambda: self._send(302, {"Location": "/media/"}), "/media/": lambda: self._static("media.html"), "/healthz": lambda: self._json(200, {"status": "ok", "version": APP_VERSION}), "/media/api/status": lambda: self._json(200, self.app.get_status()), "/media/api/tasks": lambda: self._json(200, {"tasks": self.app.list_tasks()}), "/media/api/events": self._sse, "/media/api/cookies": lambda: self._json(200, self.app.get_cookie_status()), "/media/api/quick-detect": lambda: self._quick_detect(parsed.query)}
     if fn := rt.get(p): return fn()
     if p.startswith("/media/api/files/"): return self._dl_file(p[17:].strip("/"))
     if p.startswith("/static/"): return self._static(p[8:])
     self._json(404, {"error": "路由不存在"})
-  def do_POST(self):
+  def do_POST(self) -> None:
     p = urlsplit(self.path).path
     try:
       if p == "/media/api/probe": return self._json(200, self.app.probe_url(str(self._rjson().get("url") or "")))
@@ -447,7 +522,7 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
     except RuntimeError as e: return self._json(502, {"ok": False, "error": str(e)})
     except OSError as e: return self._json(500, {"error": f"保存失败：{e}"})
     self._json(404, {"error": "路由不存在"})
-  def do_DELETE(self):
+  def do_DELETE(self) -> None:
     p = urlsplit(self.path).path
     if p.startswith("/media/api/tasks/"):
       tid = p[17:].strip("/")
@@ -459,14 +534,15 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
 
 AppState = MediaHubApp
 
-def create_server(config=None, *, app_state=None, host=None, port=None):
+def create_server(config: AppConfig | None = None, *, app_state: MediaHubApp | None = None, host: str | None = None, port: int | None = None) -> MediaHubHTTPServer:
   st = app_state or MediaHubApp(config or AppConfig.from_env())
   return MediaHubHTTPServer((host if host is not None else st.config.host, port if port is not None else st.config.port), MediaHubRequestHandler, st)
 
-def main():
+def main() -> None:
   cfg = AppConfig.from_env(); srv = create_server(cfg)
   log.info("media-hub-lite v%s listening on %s:%s", APP_VERSION, cfg.host, srv.server_address[1])
-  def _sig(sn, _): log.info("Signal %s, stopping...", sn); threading.Thread(target=srv.shutdown, daemon=True).start()
+  def _sig(sn: int, _: Any) -> None:
+    log.info("Signal %s, stopping...", sn); threading.Thread(target=srv.shutdown, daemon=True).start()
   signal.signal(signal.SIGTERM, _sig); signal.signal(signal.SIGINT, _sig)
   try: srv.serve_forever()
   finally: srv.server_close(); srv.app_state.stop()
