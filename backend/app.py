@@ -14,6 +14,7 @@ from adapters import (
   extract_url, format_bilibili_api_probe, format_probe_result, normalize_bilibili_url,
   parse_cookies, platform_headers, quick_detect, validate_url,
 )
+from bili_vip import BiliVipBigPointRunner, extract_bili_auth, missing_bili_auth_fields
 
 APP_VERSION = "1.0.0"
 _TID_RE = re.compile(r"^[a-f0-9-]{8,64}$")
@@ -41,16 +42,24 @@ class AppConfig:
   max_filesize_mb: int = 2048
   cooldown_412_seconds: int = 300
   max_concurrent_downloads: int = 2
+  bili_sign_enabled: bool = False
+  bili_sign_hour: int = 9
 
   @classmethod
   def from_env(cls) -> AppConfig:
     g, sd = os.environ.get, Path(__file__).resolve().parent / "static"
+    bse = g("BILI_SIGN_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    try:
+      bsh = max(0, min(23, int(g("BILI_SIGN_HOUR", "9"))))
+    except ValueError:
+      bsh = 9
     return cls(
       g("HOST", "0.0.0.0"), int(g("PORT", "8080")), Path(g("DATA_DIR", "/data/downloads")),
       Path(g("COOKIE_FILE", "/data/secrets/cookies.txt")), Path(g("STATIC_DIR", str(sd))),
       g("YTDLP_BIN", "yt-dlp"), int(g("FILE_TTL_MINUTES", "120")), int(g("MIN_FREE_MB", "2048")),
       int(g("MAX_FILESIZE_MB", "2048")), int(g("COOLDOWN_412_SECONDS", "300")),
       max(1, min(4, int(g("MAX_CONCURRENT_DOWNLOADS", "2")))),
+      bili_sign_enabled=bse, bili_sign_hour=bsh,
     )
 
 class EventBroker:
@@ -116,13 +125,17 @@ class MediaHubApp:
     *,
     probe_runner: Callable[[list[str], int], tuple[int, str, str]] | None = None,
     bili_api_fetcher: Callable[..., Any] | None = None,
+    bili_vip_requester: Callable[..., Any] | None = None,
+    bili_vip_sleep: Callable[[float], None] | None = None,
     start_background: bool = True,
   ) -> None:
     self.config = self._c = config or AppConfig.from_env()
     self._c.data_dir.mkdir(parents=True, exist_ok=True)
     self._c.cookie_file.parent.mkdir(parents=True, exist_ok=True)
     self._probe_runner, self._bili_api_fetcher = probe_runner, bili_api_fetcher
+    self._bili_vip_requester, self._bili_vip_sleep = bili_vip_requester, bili_vip_sleep
     self.broker, self._lk = EventBroker(), threading.Lock()
+    self.events = self.broker
     self._tasks: dict[str, dict[str, Any]] = {}
     self._procs: dict[str, subprocess.Popen[str]] = {}
     self._cancels: dict[str, threading.Event] = {}
@@ -131,6 +144,11 @@ class MediaHubApp:
     self._cd, self._ver, self._dk = 0.0, None, (0.0, 0)
     self._pc: OrderedDict[tuple[str, float], tuple[float, dict[str, Any]]] = OrderedDict()
     self._sc: dict[Path, tuple[int, bytes, str, str]] = {}
+    self._bili_vip_lock = threading.Lock()
+    self._bili_vip_running: bool = False
+    self._bili_vip_last_run: dict[str, Any] | None = None
+    self._bili_vip_last_auto_date: str = ""
+    self._load_bili_vip_state()
     self._stop_event, self._ws, self._cth = threading.Event(), [], None
     if start_background: self.start()
   def start(self) -> None:
@@ -190,6 +208,115 @@ class MediaHubApp:
     try: self._c.cookie_file.unlink(missing_ok=True)
     except OSError as e: raise RuntimeError(f"删除失败：{e}") from e
     return dict(ok=True, configured=False, size=0, updated_at=None)
+  @staticmethod
+  def _sanitize_bili_vip_report(report: dict[str, Any]) -> dict[str, Any]:
+    tasks_raw = report.get("tasks")
+    tasks: list[dict[str, str]] = []
+    if isinstance(tasks_raw, list):
+      for item in tasks_raw:
+        if isinstance(item, dict):
+          tasks.append({str(k): str(v) for k, v in item.items()})
+    return {
+      "ok": bool(report.get("ok", False)),
+      "signed": bool(report.get("signed", False)),
+      "points_before": int(report.get("points_before", 0) or 0),
+      "points_after": int(report.get("points_after", 0) or 0),
+      "points_gained": int(report.get("points_gained", 0) or 0),
+      "expire_point": int(report.get("expire_point", 0) or 0),
+      "expire_days": int(report.get("expire_days", 0) or 0),
+      "vip_exp_claimed": bool(report.get("vip_exp_claimed", False)),
+      "tasks": tasks,
+      "ran_at": str(report.get("ran_at") or ""),
+      "error": str(report.get("error") or ""),
+    }
+  def _load_bili_vip_state(self) -> None:
+    sf = self.config.cookie_file.parent / "bili_vip_state.json"
+    try:
+      if not sf.is_file(): return
+      raw = json.loads(sf.read_text(encoding="utf-8"))
+      if isinstance(raw, dict):
+        lr = raw.get("last_run") if "last_run" in raw else raw
+        if isinstance(lr, dict) and "ok" in lr:
+          self._bili_vip_last_run = self._sanitize_bili_vip_report(lr)
+        if isinstance(raw.get("last_auto_date"), str):
+          self._bili_vip_last_auto_date = raw["last_auto_date"]
+    except Exception:
+      pass
+  def _save_bili_vip_state(self, last_run: dict[str, Any], last_auto_date: str) -> None:
+    sf = self.config.cookie_file.parent / "bili_vip_state.json"
+    try:
+      sf.parent.mkdir(parents=True, exist_ok=True)
+      payload = json.dumps({"last_run": last_run, "last_auto_date": last_auto_date}, ensure_ascii=False)
+      fd, tmp = tempfile.mkstemp(prefix=".bili-vip-", dir=str(sf.parent)); tp = Path(tmp)
+      try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(payload)
+        os.chmod(tp, 0o600); os.replace(tp, sf); os.chmod(sf, 0o600)
+      except Exception:
+        tp.unlink(missing_ok=True); raise
+    except Exception:
+      pass
+  def _read_bili_auth(self) -> tuple[dict[str, str], list[str]]:
+    text = ""
+    try:
+      if self._c.cookie_file.is_file():
+        text = self._c.cookie_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+      text = ""
+    auth = extract_bili_auth(text)
+    return auth, missing_bili_auth_fields(auth)
+  def get_bili_vip_status(self) -> dict[str, Any]:
+    _, missing = self._read_bili_auth()
+    with self._bili_vip_lock:
+      running = self._bili_vip_running
+      last_run = dict(self._bili_vip_last_run) if self._bili_vip_last_run is not None else None
+    return {
+      "enabled": self._c.bili_sign_enabled,
+      "hour": self._c.bili_sign_hour,
+      "cookie_ready": len(missing) == 0,
+      "missing_cookies": missing,
+      "running": running,
+      "last_run": last_run,
+    }
+  def run_bili_vip_checkin(self) -> tuple[int, dict[str, Any]]:
+    auth, missing = self._read_bili_auth()
+    if missing:
+      return 400, {"error": "缺少 B 站登录 Cookie（需要 DedeUserID、SESSDATA、bili_jct），请先在上方导入 Cookie。"}
+    with self._bili_vip_lock:
+      if self._bili_vip_running:
+        return 409, {"error": "大积分签到正在执行中，请稍候。"}
+      self._bili_vip_running = True
+    kwargs: dict[str, Any] = {}
+    if self._bili_vip_requester is not None: kwargs["requester"] = self._bili_vip_requester
+    if self._bili_vip_sleep is not None: kwargs["sleep_fn"] = self._bili_vip_sleep
+    report: dict[str, Any] | None = None
+    try:
+      raw_report = BiliVipBigPointRunner(auth, **kwargs).run()
+      report = self._sanitize_bili_vip_report(raw_report if isinstance(raw_report, dict) else {})
+    except Exception as exc:
+      report = self._sanitize_bili_vip_report({
+        "ok": False,
+        "ran_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        "error": str(exc) or "大积分签到执行失败。",
+      })
+    finally:
+      with self._bili_vip_lock:
+        if report is not None:
+          self._bili_vip_last_run = report
+        lad = self._bili_vip_last_auto_date
+        self._bili_vip_running = False
+    assert report is not None
+    self._save_bili_vip_state(report, lad)
+    self.events.publish("bili_vip", self.get_bili_vip_status())
+    return 200, dict(report)
+  def _maybe_run_scheduled_bili_vip(self) -> None:
+    if not self._c.bili_sign_enabled: return
+    lt = time.localtime()
+    if lt.tm_hour != self._c.bili_sign_hour: return
+    today = time.strftime("%Y-%m-%d", lt)
+    with self._bili_vip_lock:
+      if today == self._bili_vip_last_auto_date or self._bili_vip_running: return
+      self._bili_vip_last_auto_date = today
+    threading.Thread(target=self.run_bili_vip_checkin, name="bili-vip-auto", daemon=True).start()
   def get_status(self) -> dict[str, Any]:
     now = time.time()
     with self._lk:
@@ -410,7 +537,9 @@ class MediaHubApp:
       with self._lk: self._procs.pop(tid, None)
     return "" if rc == 0 else ("\n".join(lns) or f"exit {rc}")
   def _cloop(self) -> None:
-    while not self._stop_event.wait(_CLN_INT): self.cleanup_expired_files()
+    while not self._stop_event.wait(_CLN_INT):
+      self.cleanup_expired_files()
+      self._maybe_run_scheduled_bili_vip()
   def cleanup_expired_files(self) -> int:
     cut, rm = time.time() - max(1, self._c.file_ttl_minutes) * 60, 0
     with self._lk:
@@ -505,7 +634,18 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
   def do_GET(self) -> None:
     parsed = urlsplit(self.path)
     p = parsed.path
-    rt = {"/": lambda: self._static("portal.html"), "/media": lambda: self._send(302, {"Location": "/media/"}), "/media/": lambda: self._static("media.html"), "/healthz": lambda: self._json(200, {"status": "ok", "version": APP_VERSION}), "/media/api/status": lambda: self._json(200, self.app.get_status()), "/media/api/tasks": lambda: self._json(200, {"tasks": self.app.list_tasks()}), "/media/api/events": self._sse, "/media/api/cookies": lambda: self._json(200, self.app.get_cookie_status()), "/media/api/quick-detect": lambda: self._quick_detect(parsed.query)}
+    rt = {
+      "/": lambda: self._static("portal.html"),
+      "/media": lambda: self._send(302, {"Location": "/media/"}),
+      "/media/": lambda: self._static("media.html"),
+      "/healthz": lambda: self._json(200, {"status": "ok", "version": APP_VERSION}),
+      "/media/api/status": lambda: self._json(200, self.app.get_status()),
+      "/media/api/tasks": lambda: self._json(200, {"tasks": self.app.list_tasks()}),
+      "/media/api/events": self._sse,
+      "/media/api/cookies": lambda: self._json(200, self.app.get_cookie_status()),
+      "/media/api/quick-detect": lambda: self._quick_detect(parsed.query),
+      "/media/api/bili-vip/status": lambda: self._json(200, self.app.get_bili_vip_status()),
+    }
     if fn := rt.get(p): return fn()
     if p.startswith("/media/api/files/"): return self._dl_file(p[17:].strip("/"))
     if p.startswith("/static/"): return self._static(p[8:])
@@ -518,6 +658,8 @@ class MediaHubRequestHandler(BaseHTTPRequestHandler):
         b = self._rjson(); st, pl = self.app.enqueue_task(str(b.get("url") or ""), str(b.get("quality") or "best")); return self._json(st, pl)
       if p == "/media/api/cookies":
         b = self._rjson(_MAX_CK); return self._json(200, self.app.save_cookies(str(b.get("mode") or ""), str(b.get("content") or b.get("sessdata") or "")))
+      if p == "/media/api/bili-vip/run":
+        st, pl = self.app.run_bili_vip_checkin(); return self._json(st, pl)
     except ValueError as e: return self._json(400, {"ok": False, "error": str(e)} if p == "/media/api/probe" else {"error": str(e)})
     except RuntimeError as e: return self._json(502, {"ok": False, "error": str(e)})
     except OSError as e: return self._json(500, {"error": f"保存失败：{e}"})

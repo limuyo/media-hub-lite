@@ -45,6 +45,9 @@ details.ck>summary::-webkit-details-marker{display:none}
 .cb{padding:14px 18px 18px;border-top:1px solid var(--bd);display:flex;flex-direction:column;gap:12px}
 .cn{font-size:.81rem;color:var(--mu);background:var(--s2);border:1px solid var(--bd);border-radius:9px;padding:9px 11px}
 .tbtn{padding:6px 12px;font-size:.83rem}.tbtn.a{background:var(--ab);border-color:var(--ac);color:var(--ac)}.cp{display:none}.cp.a{display:block}
+.vl{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px}.vl:empty{display:none}
+.vi{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:8px;background:var(--s2);border:1px solid var(--bd);font-size:.78rem;color:var(--tx)}
+.hd{display:none}
 @media(max-width:600px){.tp{flex-direction:column}.ta{width:100%;justify-content:flex-end}}
 </style>
 </head>
@@ -79,6 +82,23 @@ details.ck>summary::-webkit-details-marker{display:none}
 <div id="c-fb" class="fb" role="status"></div>
 </div>
 </details>
+<section class="cd" id="vip-cd" aria-label="B 站大会员大积分签到">
+<div class="sh">
+<div class="nl"><h2 class="st">B 站大会员大积分签到</h2><span class="bg queued" id="v-ck">检测中…</span></div>
+<span class="ht" id="v-sc">手动触发</span>
+</div>
+<div class="ct">
+<div class="ps">
+<span class="pl">大积分 <strong id="v-pt">--</strong></span>
+<span class="pl">本次获得 <strong id="v-gn">--</strong></span>
+<span class="pl hd" id="v-ex-w">即将过期 <strong id="v-ex">--</strong></span>
+<span class="pl hd" id="v-tm-w">最近执行 <strong id="v-tm">--</strong></span>
+</div>
+<div class="bs"><button type="button" id="b-vp" class="bp sm">立即执行大积分签到</button></div>
+</div>
+<div id="v-fb" class="fb" role="status"></div>
+<div id="v-ls" class="vl"></div>
+</section>
 </div>
 <script>
 (()=>{
@@ -89,7 +109,9 @@ const pCd=$("p-cd"),pPl=$("p-pl"),pUp=$("p-up"),pDu=$("p-du"),pTi=$("p-ti"),pEx=
 const pDk=$("p-dk"),pCk=$("p-ck"),pYt=$("p-yt"),sse=$("sse"),tl=$("tl");
 const tSe=$("t-se"),tNs=$("t-ns"),pSe=$("p-se"),pNs=$("p-ns");
 const iSe=$("i-se"),iNs=$("i-ns"),bSv=$("b-sv"),bCl=$("b-cl"),cFb=$("c-fb"),ckSt=$("ck-st");
-let ckMode="sessdata",order=[];
+const vCk=$("v-ck"),vSc=$("v-sc"),vPt=$("v-pt"),vGn=$("v-gn"),vExW=$("v-ex-w"),vEx=$("v-ex");
+const vTmW=$("v-tm-w"),vTm=$("v-tm"),bVp=$("b-vp"),vFb=$("v-fb"),vLs=$("v-ls");
+let ckMode="sessdata",order=[],vipBusy=false,vipState=null;
 const tasks=new Map(),ST={queued:"排队中",running:"下载中",done:"已完成",error:"失败"};
 const safeHref=u=>typeof u==="string"&&u.startsWith("/")&&!u.startsWith("//")?u:"/tomato/";
 const fb=(el,msg,ok,href,lt)=>{
@@ -112,6 +134,83 @@ return h?h+":"+p(m)+":"+p(c):m+":"+p(c);
 const dk=d=>typeof d?.free_mb==="number"&&Number.isFinite(d.free_mb)?(d.free_mb>=1024?(d.free_mb/1024).toFixed(1)+" GB":Math.round(d.free_mb)+" MB"):(d?.disk_free_human||"--");
 const setCk=v=>{if(v===true)pCk.textContent=ckSt.textContent="已配置";else if(v===false)pCk.textContent=ckSt.textContent="未配置";};
 const pctOf=t=>t.status==="done"?100:(typeof t.progress==="number"&&Number.isFinite(t.progress)?Math.max(0,Math.min(100,t.progress<=1&&t.progress>0?Math.round(t.progress*100):Math.round(t.progress))):0);
+const vipTaskClass=s=>{
+const v=String(s||"").toLowerCase();
+if(["done","ok","completed","claimed","signed","already_done","already_claimed","success"].includes(v))return"bg done";
+if(v.startsWith("failed")||["error","fail"].includes(v))return"bg error";
+return"bg queued";
+};
+function renderVip(st){
+if(!st||typeof st!=="object")return;
+vipState=st;
+const ready=Boolean(st.cookie_ready);
+vCk.className=ready?"bg done":"bg error";
+vCk.textContent=ready?"已就绪":"缺少 Cookie";
+const miss=Array.isArray(st.missing_cookies)?st.missing_cookies.filter(Boolean):[];
+vCk.title=miss.length?"缺少字段: "+miss.join(", "):"";
+if(st.enabled){
+const hh=String(Number.isFinite(Number(st.hour))?Math.max(0,Math.min(23,Math.floor(Number(st.hour)))):0).padStart(2,"0");
+vSc.textContent="每日 "+hh+":00 自动";
+}else{
+vSc.textContent="手动触发";
+}
+const busy=Boolean(st.running)||vipBusy;
+bVp.disabled=busy;
+bVp.textContent=busy?"签到执行中…":"立即执行大积分签到";
+const lr=st.last_run&&typeof st.last_run==="object"?st.last_run:null;
+if(lr){
+vPt.textContent=typeof lr.points_after==="number"&&Number.isFinite(lr.points_after)?String(lr.points_after):"--";
+const gn=typeof lr.points_gained==="number"&&Number.isFinite(lr.points_gained)?lr.points_gained:null;
+vGn.textContent=gn!==null?(gn>=0?"+"+gn:String(gn)):"--";
+if(typeof lr.expire_point==="number"&&lr.expire_point>0){
+vExW.classList.remove("hd");
+vEx.textContent=lr.expire_point+(lr.expire_days?" ("+lr.expire_days+"天)":"");
+}else{
+vExW.classList.add("hd");
+}
+if(lr.ran_at){
+vTmW.classList.remove("hd");
+vTm.textContent=String(lr.ran_at).replace("T"," ").slice(0,19);
+}else{
+vTmW.classList.add("hd");
+}
+vLs.textContent="";
+if(Array.isArray(lr.tasks)){
+for(const tk of lr.tasks){
+if(!tk||typeof tk!=="object")continue;
+const row=mk("span","vi");
+row.append(mk("span",vipTaskClass(tk.status),String(tk.status||"ok")),mk("span","",String(tk.title||tk.code||"任务")));
+vLs.appendChild(row);
+}
+}
+}else{
+vPt.textContent="--";vGn.textContent="--";vExW.classList.add("hd");vTmW.classList.add("hd");vLs.textContent="";
+}
+}
+async function loadVip(){
+try{const{ok,data:d}=await api("./api/bili-vip/status");if(ok&&d&&typeof d==="object")renderVip(d);}catch{}
+}
+async function runVip(){
+vipBusy=true;bVp.disabled=true;bVp.textContent="签到执行中…";fb(vFb,"");
+try{
+const{ok,status,data:d}=await api("./api/bili-vip/run","POST");
+if(!ok){
+fb(vFb,d.error||"执行失败 ("+status+")",false);
+return;
+}
+if(vipState)renderVip(Object.assign({},vipState,{running:false,last_run:d}));
+if(d.ok){
+const g=typeof d.points_gained==="number"?(d.points_gained>=0?"+"+d.points_gained:String(d.points_gained)):"+0";
+fb(vFb,(d.signed?"大积分签到完成":"任务执行完成")+"，当前大积分 "+(d.points_after??"--")+" ("+g+")",true);
+}else{
+fb(vFb,d.error||"大积分签到未完全成功",false);
+}
+}catch{
+fb(vFb,"大积分签到请求失败",false);
+}finally{
+vipBusy=false;loadVip();
+}
+}
 async function loadStatus(){
 try{const{ok,data:d}=await api("./api/status");if(!ok)throw 0;pDk.textContent=dk(d);pYt.textContent=String(d.ytdlp_version||"未知");setCk(d.cookies_configured??d.has_cookies??d.cookies?.configured);}catch{pDk.textContent="离线";}
 }
@@ -141,6 +240,7 @@ const onSse=raw=>{let d;try{d=JSON.parse(raw);}catch{return;}if(Array.isArray(d)
 function connect(){
 const es=new EventSource("./api/events");es.onopen=()=>{sse.textContent="已连接";};es.onmessage=e=>onSse(e.data);
 for(const ev of["snapshot","tasks","task_update","task","update","deleted"])es.addEventListener(ev,e=>onSse(e.data));
+es.addEventListener("bili_vip",e=>{try{const d=JSON.parse(e.data);if(d&&typeof d==="object")renderVip(d);}catch{}});
 es.onerror=()=>{sse.textContent="重连中…";};
 }
 async function probe(){
@@ -186,18 +286,19 @@ try{
 const body=ckMode==="sessdata"?{mode:"sessdata",sessdata:v,content:v}:{mode:"netscape",content:v};
 const{ok,status,data:d}=await api("./api/cookies","POST",body);
 if(!ok)return fb(cFb,d.error||"保存失败 ("+status+")",false);
-iSe.value=iNs.value="";fb(cFb,"已保存 (chmod 600)",true);setCk(true);loadStatus();
+iSe.value=iNs.value="";fb(cFb,"已保存 (chmod 600)",true);setCk(true);loadStatus();loadVip();
 }catch{fb(cFb,"保存失败",false);}finally{bSv.disabled=false;}
 }
 async function clearCk(){
 bCl.disabled=true;
-try{const{ok,status}=await api("./api/cookies","DELETE");if(!ok)return fb(cFb,"清除失败 ("+status+")",false);iSe.value=iNs.value="";fb(cFb,"已清除 Cookie",true);setCk(false);loadStatus();}catch{fb(cFb,"清除失败",false);}finally{bCl.disabled=false;}
+try{const{ok,status}=await api("./api/cookies","DELETE");if(!ok)return fb(cFb,"清除失败 ("+status+")",false);iSe.value=iNs.value="";fb(cFb,"已清除 Cookie",true);setCk(false);loadStatus();loadVip();}catch{fb(cFb,"清除失败",false);}finally{bCl.disabled=false;}
 }
 bPr.addEventListener("click",probe);bDl.addEventListener("click",download);
 tSe.addEventListener("click",()=>setTab("sessdata"));tNs.addEventListener("click",()=>setTab("netscape"));
 bSv.addEventListener("click",saveCk);bCl.addEventListener("click",clearCk);
+bVp.addEventListener("click",runVip);
 url.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")download();});
-loadStatus();loadTasks();connect();
+loadStatus();loadTasks();loadVip();connect();
 })();
 </script>
 </body>

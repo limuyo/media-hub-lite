@@ -701,5 +701,321 @@ class TestBilibiliAndTomatoOptimizations(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self.adapters.quick_detect(bad)
 
+
+def _make_fake_bili_vip_requester():
+    """Return a deterministic offline BiliTool mock requester and its call log."""
+    calls: list[tuple[str, str, str]] = []
+    combine_calls = 0
+
+    def fake_requester(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body_bytes: bytes | None,
+        timeout: float,
+    ) -> dict:
+        nonlocal combine_calls
+        body_text = body_bytes.decode("utf-8", errors="replace") if body_bytes else ""
+        calls.append((method.upper(), url, body_text))
+
+        if "three_days_sign" in url:
+            return {
+                "code": 0,
+                "message": "0",
+                "data": {
+                    "big_point": {"point": 100},
+                    "three_day_sign": {"signed": False},
+                },
+            }
+        if "score/task/sign2" in url:
+            return {"code": 0, "message": "0", "data": {}}
+        if "privilege/my" in url:
+            return {
+                "code": 0,
+                "message": "0",
+                "data": {
+                    "list": [
+                        {"type": 1, "state": 1},
+                        {"type": 9, "state": 0},
+                    ]
+                },
+            }
+        if "experience/add" in url:
+            return {"code": 0, "message": "0", "data": {"type": 9, "is_grant": True}}
+        if "task/combine" in url:
+            combine_calls += 1
+            pts = 100 if combine_calls == 1 else 155
+            return {
+                "code": 0,
+                "message": "0",
+                "data": {
+                    "vip_info": {"type": 2, "status": 1},
+                    "point_info": {
+                        "point": pts,
+                        "expire_point": 20,
+                        "expire_days": 15,
+                    },
+                    "task_info": {
+                        "modules": [
+                            {
+                                "module_title": "福利任务",
+                                "common_task_item": [
+                                    {
+                                        "task_code": "bonus",
+                                        "title": "大会员福利大积分",
+                                        "state": 0,
+                                    }
+                                ],
+                            },
+                            {
+                                "module_title": "日常任务",
+                                "common_task_item": [
+                                    {
+                                        "task_code": "dress-view",
+                                        "title": "浏览装扮商城主页10秒",
+                                        "state": 0,
+                                    },
+                                    {
+                                        "task_code": "vipmallview",
+                                        "title": "浏览会员购页面10秒",
+                                        "state": 0,
+                                    },
+                                    {
+                                        "task_code": "animatetab",
+                                        "title": "浏览追番频道页10秒",
+                                        "state": 0,
+                                    },
+                                    {
+                                        "task_code": "filmtab",
+                                        "title": "浏览影视频道页10秒",
+                                        "state": 0,
+                                    },
+                                    {
+                                        "task_code": "ogvwatchnew",
+                                        "title": "观看任意番剧/影视剧内容",
+                                        "state": 0,
+                                    },
+                                    {
+                                        "task_code": "mallbuy",
+                                        "title": "购买会员购",
+                                        "state": 0,
+                                    },
+                                ],
+                            },
+                        ]
+                    },
+                },
+            }
+        if "score/task/receive/v2" in url:
+            return {"code": 0, "message": "0", "data": {}}
+        if "score/task/complete/v2" in url:
+            return {"code": 0, "message": "0", "data": {}}
+        if "score/task/complete" in url:
+            return {"code": 0, "message": "0", "data": {}}
+        if "deliver/task/complete" in url:
+            return {"code": 0, "message": "0", "data": {}}
+        if "show.bilibili.com" in url and "dispatch" in url:
+            return {"code": 0, "errno": 0, "msg": "ok", "data": {}}
+        raise AssertionError(f"Unexpected mocked URL: {method} {url}")
+
+    return fake_requester, calls
+
+
+class TestBiliVipBigPoint(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not (BACKEND_DIR / "bili_vip.py").is_file():
+            raise unittest.SkipTest("backend/bili_vip.py not present yet")
+        cls.bili_vip = _import_backend_module("bili_vip")
+        cls.app = _import_backend_module("app")
+
+    def test_extract_bili_auth_netscape_and_missing(self) -> None:
+        netscape_full = (
+            "# Netscape HTTP Cookie File\n"
+            ".bilibili.com\tTRUE\t/\tTRUE\t1999999999\tDedeUserID\t12345678\n"
+            "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\ttest_sessdata_val_abc\n"
+            ".bilibili.com\tTRUE\t/\tFALSE\t1999999999\tbili_jct\ttest_csrf_val_xyz\n"
+            ".bilibili.com\tTRUE\t/\tFALSE\t1999999999\tbuvid3\tTEST-BUVID3-001\n"
+            ".example.com\tTRUE\t/\tFALSE\t1999999999\tSESSDATA\tignored_other_domain\n"
+        )
+        auth = self.bili_vip.extract_bili_auth(netscape_full)
+        self.assertEqual(auth["DedeUserID"], "12345678")
+        self.assertEqual(auth["SESSDATA"], "test_sessdata_val_abc")
+        self.assertEqual(auth["bili_jct"], "test_csrf_val_xyz")
+        self.assertEqual(auth["buvid3"], "TEST-BUVID3-001")
+        self.assertEqual(self.bili_vip.missing_bili_auth_fields(auth), [])
+
+        netscape_partial = (
+            "# Netscape HTTP Cookie File\n"
+            ".bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\tonly_sessdata_here\n"
+        )
+        partial_auth = self.bili_vip.extract_bili_auth(netscape_partial)
+        self.assertEqual(partial_auth, {"SESSDATA": "only_sessdata_here"})
+        missing = self.bili_vip.missing_bili_auth_fields(partial_auth)
+        self.assertIn("DedeUserID", missing)
+        self.assertIn("bili_jct", missing)
+        self.assertNotIn("SESSDATA", missing)
+
+        empty_missing = self.bili_vip.missing_bili_auth_fields(self.bili_vip.extract_bili_auth(""))
+        self.assertEqual(set(empty_missing), {"DedeUserID", "SESSDATA", "bili_jct"})
+
+    def test_bili_vip_runner_full_flow_and_secret_hygiene(self) -> None:
+        secret_sess = "unit_test_secret_sessdata_99887766"
+        secret_jct = "unit_test_secret_bili_jct_55443322"
+        auth = {
+            "DedeUserID": "998877",
+            "SESSDATA": secret_sess,
+            "bili_jct": secret_jct,
+            "buvid3": "TEST-BUVID-9988",
+        }
+        fake_requester, calls = _make_fake_bili_vip_requester()
+        runner = self.bili_vip.BiliVipBigPointRunner(
+            auth,
+            requester=fake_requester,
+            sleep_fn=lambda _: None,
+            view_delay=0.0,
+            pace_delay=0.0,
+        )
+        report = runner.run()
+
+        self.assertTrue(report["ok"], f"Expected ok=True, got {report}")
+        self.assertTrue(report["signed"])
+        self.assertEqual(report["points_before"], 100)
+        self.assertEqual(report["points_after"], 155)
+        self.assertEqual(report["points_gained"], 55)
+        self.assertEqual(report["expire_point"], 20)
+        self.assertEqual(report["expire_days"], 15)
+        self.assertTrue(report["vip_exp_claimed"])
+        self.assertEqual(report["error"], "")
+
+        called_urls = [url for _, url, _ in calls]
+        for expected_ep in (
+            "three_days_sign",
+            "score/task/sign2",
+            "privilege/my",
+            "experience/add",
+            "task/combine",
+            "score/task/receive/v2",
+            "score/task/complete",
+            "score/task/complete/v2",
+            "deliver/task/complete",
+            "show.bilibili.com/api/activity/fire/common/event/dispatch",
+        ):
+            self.assertTrue(
+                any(expected_ep in u for u in called_urls),
+                f"Expected endpoint {expected_ep!r} to be called; got {called_urls}",
+            )
+
+        for _, url, body_text in calls:
+            self.assertNotIn("mallbuy", body_text, f"Paid task must never be called: {url} {body_text}")
+            self.assertNotIn("购买会员购", body_text, f"Paid task must never be called: {url} {body_text}")
+
+        paid_items = [t for t in report["tasks"] if t.get("title") == "购买会员购"]
+        self.assertTrue(paid_items, "Expected paid task recorded as skipped in report tasks")
+        self.assertEqual(paid_items[0]["status"], "skipped_paid")
+
+        serialized = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn(secret_sess, serialized, "SESSDATA secret leaked into report JSON")
+        self.assertNotIn(secret_jct, serialized, "bili_jct secret leaked into report JSON")
+
+    def test_bili_vip_http_status_and_run_endpoints(self) -> None:
+        secret_sess = "unit_test_http_sessdata_11223344"
+        secret_jct = "unit_test_http_bili_jct_66778899"
+        fake_requester, _ = _make_fake_bili_vip_requester()
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self.app.AppConfig(
+                data_dir=td_path / "downloads",
+                cookie_file=td_path / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+            )
+            st = self.app.MediaHubApp(
+                cfg,
+                bili_vip_requester=fake_requester,
+                bili_vip_sleep=lambda _: None,
+                start_background=False,
+            )
+            srv = self.app.create_server(cfg, app_state=st, host="127.0.0.1", port=0)
+            host, port = srv.server_address[:2]
+            base_url = f"http://{host}:{port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+
+            def http_json(method: str, path: str):
+                req = urllib.request.Request(base_url + path, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            try:
+                code, status_before = http_json("GET", "/media/api/bili-vip/status")
+                self.assertEqual(code, 200)
+                self.assertFalse(status_before["cookie_ready"])
+                self.assertTrue(status_before["missing_cookies"])
+                self.assertFalse(status_before["running"])
+                self.assertIsNone(status_before["last_run"])
+
+                code, run_err = http_json("POST", "/media/api/bili-vip/run")
+                self.assertEqual(code, 400)
+                self.assertTrue(run_err.get("error"))
+
+                cfg.cookie_file.parent.mkdir(parents=True, exist_ok=True)
+                cfg.cookie_file.write_text(
+                    "# Netscape HTTP Cookie File\n"
+                    ".bilibili.com\tTRUE\t/\tTRUE\t1999999999\tDedeUserID\t123456\n"
+                    f".bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\t{secret_sess}\n"
+                    f".bilibili.com\tTRUE\t/\tFALSE\t1999999999\tbili_jct\t{secret_jct}\n"
+                    ".bilibili.com\tTRUE\t/\tFALSE\t1999999999\tbuvid3\tTEST-BUVID-HTTP\n",
+                    encoding="utf-8",
+                )
+                os.chmod(cfg.cookie_file, 0o600)
+
+                code, status_ready = http_json("GET", "/media/api/bili-vip/status")
+                self.assertEqual(code, 200)
+                self.assertTrue(status_ready["cookie_ready"])
+                self.assertEqual(status_ready["missing_cookies"], [])
+
+                code, run_ok = http_json("POST", "/media/api/bili-vip/run")
+                self.assertEqual(code, 200)
+                self.assertTrue(run_ok["ok"])
+                self.assertTrue(run_ok["signed"])
+                self.assertEqual(run_ok["points_before"], 100)
+                self.assertEqual(run_ok["points_after"], 155)
+                self.assertEqual(run_ok["points_gained"], 55)
+                self.assertTrue(run_ok["vip_exp_claimed"])
+
+                code, status_after = http_json("GET", "/media/api/bili-vip/status")
+                self.assertEqual(code, 200)
+                self.assertIsNotNone(status_after["last_run"])
+                self.assertEqual(status_after["last_run"]["points_after"], 155)
+                self.assertEqual(status_after["last_run"]["points_gained"], 55)
+                status_text = json.dumps(status_after, ensure_ascii=False)
+                self.assertNotIn(secret_sess, status_text)
+                self.assertNotIn(secret_jct, status_text)
+
+                state_file = cfg.cookie_file.parent / "bili_vip_state.json"
+                self.assertTrue(state_file.is_file(), "Expected bili_vip_state.json to be persisted")
+                persisted_text = state_file.read_text(encoding="utf-8")
+                self.assertNotIn(secret_sess, persisted_text)
+                self.assertNotIn(secret_jct, persisted_text)
+
+                st_reloaded = self.app.MediaHubApp(
+                    cfg,
+                    bili_vip_requester=fake_requester,
+                    bili_vip_sleep=lambda _: None,
+                    start_background=False,
+                )
+                reloaded_status = st_reloaded.get_bili_vip_status()
+                self.assertIsNotNone(reloaded_status["last_run"])
+                self.assertEqual(reloaded_status["last_run"]["points_after"], 155)
+                self.assertEqual(reloaded_status["last_run"]["points_gained"], 55)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                st.stop()
+
 if __name__ == "__main__":
     unittest.main()

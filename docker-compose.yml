@@ -92,6 +92,8 @@ services:
       - MIN_FREE_MB=${MIN_FREE_MB:-2048}
       - MAX_FILESIZE_MB=${MAX_FILESIZE_MB:-2048}
       - COOLDOWN_412_SECONDS=${COOLDOWN_412_SECONDS:-300}
+      - BILI_SIGN_ENABLED=${BILI_SIGN_ENABLED:-false}
+      - BILI_SIGN_HOUR=${BILI_SIGN_HOUR:-9}
       - TZ=${TZ:-Asia/Shanghai}
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\""]

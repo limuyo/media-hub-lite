@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY adapters.py app.py /app/
+COPY adapters.py app.py bili_vip.py /app/
 COPY static/ /app/static/
 
 RUN mkdir -p /data/downloads /data/secrets \
