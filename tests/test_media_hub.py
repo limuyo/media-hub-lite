@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import gzip
 import importlib
+import importlib.metadata
 import inspect
 import json
 import os
@@ -1016,6 +1018,276 @@ class TestBiliVipBigPoint(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 st.stop()
+
+
+class TestPerformanceAndVpsOptimizations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.adapters = _import_backend_module("adapters")
+        cls.app = _import_backend_module("app")
+        cls.bili_vip = _import_backend_module("bili_vip")
+
+    def test_validate_url_dns_cache_hits_once_and_blocks_ssrf(self) -> None:
+        self.assertTrue(
+            hasattr(self.adapters, "clear_dns_cache"),
+            "Expected adapters.clear_dns_cache() to exist",
+        )
+        self.adapters.clear_dns_cache()
+        self.addCleanup(self.adapters.clear_dns_cache)
+
+        resolve_counts: dict[str, int] = {}
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            resolve_counts[host] = resolve_counts.get(host, 0) + 1
+            if host == "public.example.com":
+                ip = "93.184.216.34"
+            elif host == "rebind.example.com":
+                ip = "127.0.0.1"
+            elif host == "meta.example.com":
+                ip = "169.254.169.254"
+            elif host == "lan.example.com":
+                ip = "10.0.0.8"
+            else:
+                ip = "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            u1 = self.adapters.validate_url("https://public.example.com/video/1")
+            u2 = self.adapters.validate_url("https://public.example.com/video/2")
+            self.assertEqual(u1, "https://public.example.com/video/1")
+            self.assertEqual(u2, "https://public.example.com/video/2")
+            self.assertEqual(
+                resolve_counts.get("public.example.com", 0),
+                1,
+                f"Expected DNS cache hit on second call, got counts={resolve_counts}",
+            )
+
+            # Clearing cache forces a fresh DNS lookup
+            self.adapters.clear_dns_cache()
+            self.adapters.validate_url("https://public.example.com/video/3")
+            self.assertEqual(
+                resolve_counts.get("public.example.com", 0),
+                2,
+                f"Expected fresh DNS lookup after clear_dns_cache(), got counts={resolve_counts}",
+            )
+
+            # DNS-resolved SSRF / private IPs must be rejected before caching (and remain rejected)
+            for bad_url in (
+                "http://rebind.example.com/admin",
+                "http://meta.example.com/latest/meta-data/",
+                "http://lan.example.com/internal",
+                "http://127.0.0.1/admin",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://localhost:8080/",
+            ):
+                with self.subTest(bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        self.adapters.validate_url(bad_url)
+                    with self.assertRaises(ValueError):
+                        self.adapters.validate_url(bad_url)
+
+    def test_static_gzip_negotiation_and_size_reduction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self.app.AppConfig(
+                data_dir=td_path / "downloads",
+                cookie_file=td_path / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+            )
+            st = self.app.MediaHubApp(cfg, start_background=False)
+            srv = self.app.create_server(cfg, app_state=st, host="127.0.0.1", port=0)
+            host, port = srv.server_address[:2]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    # 1. Request without Accept-Encoding -> uncompressed
+                    conn.putrequest("GET", "/media/", skip_accept_encoding=True)
+                    conn.endheaders()
+                    resp_raw = conn.getresponse()
+                    raw_body = resp_raw.read()
+                    self.assertEqual(resp_raw.status, 200)
+                    self.assertIsNone(
+                        resp_raw.getheader("Content-Encoding"),
+                        "Expected uncompressed response when Accept-Encoding is omitted",
+                    )
+                    self.assertIn(
+                        "accept-encoding",
+                        (resp_raw.getheader("Vary") or "").lower(),
+                        "Expected Vary: Accept-Encoding header",
+                    )
+                    self.assertIn(b"./api/", raw_body)
+
+                    # 2. Request with Accept-Encoding: gzip -> compressed, >50% smaller
+                    conn.request("GET", "/media/", headers={"Accept-Encoding": "gzip, deflate"})
+                    resp_gz = conn.getresponse()
+                    gz_body = resp_gz.read()
+                    self.assertEqual(resp_gz.status, 200)
+                    self.assertEqual(
+                        (resp_gz.getheader("Content-Encoding") or "").lower(),
+                        "gzip",
+                        "Expected Content-Encoding: gzip when client sends Accept-Encoding: gzip",
+                    )
+                    self.assertIn(
+                        "accept-encoding",
+                        (resp_gz.getheader("Vary") or "").lower(),
+                        "Expected Vary: Accept-Encoding header on gzipped response",
+                    )
+                    self.assertEqual(gzip.decompress(gz_body), raw_body)
+                    self.assertLess(
+                        len(gz_body),
+                        len(raw_body) * 0.5,
+                        f"Expected >50% size reduction: raw={len(raw_body)}, gz={len(gz_body)}",
+                    )
+                finally:
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                st.stop()
+
+    def test_get_ytdlp_version_uses_metadata_without_importing_ytdlp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self.app.AppConfig(
+                data_dir=td_path / "downloads",
+                cookie_file=td_path / "secrets" / "cookies.txt",
+                static_dir=BACKEND_DIR / "static",
+            )
+            st = self.app.MediaHubApp(cfg, start_background=False)
+            with (
+                mock.patch.dict(sys.modules, {"yt_dlp": None, "yt_dlp.version": None}),
+                mock.patch("importlib.metadata.version", return_value="2026.12.11") as mock_ver,
+                mock.patch(
+                    "subprocess.run",
+                    side_effect=AssertionError("subprocess.run must not be called on metadata fast path"),
+                ) as mock_subproc,
+            ):
+                v1 = st.get_ytdlp_version()
+                v2 = st.get_ytdlp_version()
+
+            self.assertEqual(v1, "2026.12.11")
+            self.assertEqual(v2, "2026.12.11")
+            mock_ver.assert_called_once_with("yt-dlp")
+            mock_subproc.assert_not_called()
+
+    def test_bili_vip_keepalive_client_retries_once_and_closes(self) -> None:
+        auth = {
+            "DedeUserID": "998877",
+            "SESSDATA": "unit_test_keepalive_sess",
+            "bili_jct": "unit_test_keepalive_jct",
+            "buvid3": "TEST-BUVID-KA",
+        }
+
+        created_conns: list[object] = []
+        request_log: list[tuple[int, str, str]] = []
+        stale_injected = {"done": False}
+
+        class _FakeResponse:
+            def __init__(self, payload: dict) -> None:
+                self.status = 200
+                self.reason = "OK"
+                self.will_close = False
+                self._raw = json.dumps(payload).encode("utf-8")
+                self.headers = {"Content-Type": "application/json"}
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def getheader(self, name: str, default=None):
+                return self.headers.get(name, default)
+
+        class _FakeHTTPSConnection:
+            def __init__(self, host, port=None, timeout=None, **kwargs) -> None:
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+                self.sock = None
+                self.closed = False
+                self.conn_id = len(created_conns) + 1
+                self._last_url = ""
+                created_conns.append(self)
+
+            def request(self, method, url, body=None, headers=None, **kwargs) -> None:
+                self._last_url = url
+                request_log.append((self.conn_id, method, url))
+
+            def getresponse(self):
+                # Inject a single stale keep-alive disconnect on the 2nd request
+                if not stale_injected["done"] and "privilege/my" in self._last_url:
+                    stale_injected["done"] = True
+                    raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+                if "three_days_sign" in self._last_url:
+                    return _FakeResponse(
+                        {
+                            "code": 0,
+                            "data": {
+                                "big_point": {"point": 100},
+                                "three_day_sign": {"signed": True},
+                            },
+                        }
+                    )
+                if "privilege/my" in self._last_url:
+                    return _FakeResponse({"code": 0, "data": {"list": []}})
+                if "task/combine" in self._last_url:
+                    return _FakeResponse(
+                        {
+                            "code": 0,
+                            "data": {
+                                "point_info": {"point": 100, "expire_point": 0, "expire_days": 0},
+                                "task_info": {"modules": []},
+                            },
+                        }
+                    )
+                raise AssertionError(f"Unexpected URL in keep-alive test: {self._last_url}")
+
+            def close(self) -> None:
+                self.closed = True
+
+        with mock.patch("http.client.HTTPSConnection", side_effect=_FakeHTTPSConnection):
+            runner = self.bili_vip.BiliVipBigPointRunner(
+                auth,
+                sleep_fn=lambda _: None,
+                view_delay=0.0,
+                pace_delay=0.0,
+            )
+            report = runner.run()
+
+        self.assertTrue(report["ok"], f"Expected ok=True after retry-once, got {report}")
+        self.assertTrue(stale_injected["done"], "Expected simulated stale disconnect to trigger")
+        self.assertEqual(
+            len(created_conns),
+            2,
+            f"Expected 2 pooled connections (1 initial + 1 after retry), got {len(created_conns)}",
+        )
+        self.assertGreaterEqual(
+            len(request_log),
+            5,
+            f"Expected >=5 requests (4 logical + 1 retry), got {request_log}",
+        )
+        self.assertTrue(
+            all(c.closed for c in created_conns),
+            "Expected all keep-alive connections to be closed after runner.run()",
+        )
+
+        # Verify custom requester injection remains 100% compatible and bypasses HTTPSConnection
+        fake_requester, custom_calls = _make_fake_bili_vip_requester()
+        with mock.patch(
+            "http.client.HTTPSConnection",
+            side_effect=AssertionError("HTTPSConnection must not be used when custom requester is injected"),
+        ):
+            custom_runner = self.bili_vip.BiliVipBigPointRunner(
+                auth,
+                requester=fake_requester,
+                sleep_fn=lambda _: None,
+                view_delay=0.0,
+                pace_delay=0.0,
+            )
+            custom_report = custom_runner.run()
+        self.assertTrue(custom_report["ok"])
+        self.assertTrue(custom_calls)
 
 if __name__ == "__main__":
     unittest.main()

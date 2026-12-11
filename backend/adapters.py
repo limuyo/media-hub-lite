@@ -1,7 +1,8 @@
 """Pure-stdlib URL extraction, SSRF validation, platform detection, Bilibili/Tomato fast-paths, yt-dlp builders, cookie/probe helpers, and error classification."""
 from __future__ import annotations
 
-import ipaddress, os, re, shutil, socket
+from collections import OrderedDict
+import ipaddress, os, re, shutil, socket, threading, time
 from pathlib import Path
 from typing import Any, Final, TypedDict
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
@@ -122,6 +123,17 @@ _BLOCKED_NETWORKS = tuple(
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal", "metadata"})
 _ARIA2_ARGS: Final[tuple[str, ...]] = ("-x", "16", "-s", "16", "-k", "1M", "--file-allocation=none", "--summary-interval=0")
 
+_DNS_CACHE_TTL: Final[float] = 300.0
+_DNS_CACHE_MAX: Final[int] = 256
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: OrderedDict[tuple[str, int], float] = OrderedDict()
+
+
+def clear_dns_cache() -> None:
+    """Clear the thread-safe DNS validation cache."""
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
+
 
 def detect_tomato_book(raw_text: str) -> ProbeResult | None:
     if not isinstance(raw_text, str):
@@ -197,7 +209,7 @@ def _try_parse_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
             return None
 
 
-def validate_url(url: str) -> str:
+def validate_url(url: str, *, resolve_dns: bool = True) -> str:
     if not isinstance(url, str):
         raise ValueError("链接必须是字符串。")
     cleaned = url.strip()
@@ -216,6 +228,41 @@ def validate_url(url: str) -> str:
         raise ValueError(f"出于安全限制，禁止访问本地或内部主机：{hostname}")
     if (ip_obj := _try_parse_ip(hostname)) is not None:
         _check_ip_allowed(ip_obj)
+        return cleaned
+    if not resolve_dns:
+        return cleaned
+
+    resolver = socket.getaddrinfo
+    cache_key = (hostname, id(resolver))
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        expires_at = _DNS_CACHE.get(cache_key)
+        if expires_at is not None:
+            if expires_at > now:
+                _DNS_CACHE.move_to_end(cache_key)
+                return cleaned
+            del _DNS_CACHE[cache_key]
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = resolver(hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return cleaned
+    if not infos:
+        return cleaned
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        if (resolved_ip := _try_parse_ip(raw_ip)) is not None:
+            _check_ip_allowed(resolved_ip)
+
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE[cache_key] = time.monotonic() + _DNS_CACHE_TTL
+        _DNS_CACHE.move_to_end(cache_key)
+        while len(_DNS_CACHE) > _DNS_CACHE_MAX:
+            _DNS_CACHE.popitem(last=False)
     return cleaned
 
 
@@ -270,7 +317,7 @@ def quick_detect(raw_text: str) -> QuickDetectResult:
             "page": None,
             "redirect_url": "/tomato/",
         }
-    url = validate_url(extract_url(raw_text))
+    url = validate_url(extract_url(raw_text), resolve_dns=False)
     pid, label = detect_platform(url)
     if pid == "bilibili":
         normalized = normalize_bilibili_url(url)

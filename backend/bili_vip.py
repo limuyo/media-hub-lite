@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import re
+import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
@@ -88,8 +91,102 @@ def _default_requester(
     return parsed
 
 
+class _KeepAliveClient:
+    """Lightweight stdlib HTTP/1.1 Keep-Alive connection pool keyed by (scheme, host, port)."""
+
+    __slots__ = ("_conns", "_ssl_ctx", "_timeout")
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self._conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+        self._ssl_ctx: ssl.SSLContext | None = None
+        self._timeout = float(timeout)
+
+    def _get_conn(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        key = (scheme, host, port)
+        conn = self._conns.get(key)
+        if conn is not None:
+            conn.timeout = timeout
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                sock.settimeout(timeout)
+            return conn
+        if scheme == "https":
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        self._conns[key] = conn
+        return conn
+
+    def _drop_conn(self, key: tuple[str, str, int]) -> None:
+        conn = self._conns.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def request(
+        self, method: str, url: str, headers: dict[str, str], body_bytes: bytes | None, timeout: float
+    ) -> dict[str, Any]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            raise ValueError(f"Unsupported URL: {url}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        key = (scheme, host, port)
+        eff_timeout = float(timeout) if timeout is not None else self._timeout
+        req_headers = {"Connection": "keep-alive", "Accept-Encoding": "identity", **headers}
+
+        raw = b""
+        status = 0
+        reason = ""
+        resp_headers = None
+        for attempt in range(2):
+            conn = self._get_conn(scheme, host, port, eff_timeout)
+            try:
+                conn.request(method, path, body=body_bytes, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                reason = getattr(resp, "reason", "")
+                resp_headers = getattr(resp, "headers", None)
+                if getattr(resp, "will_close", False):
+                    self._drop_conn(key)
+                break
+            except (http.client.HTTPException, OSError):
+                self._drop_conn(key)
+                if attempt == 1:
+                    raise
+
+        if status >= 400:
+            raise urllib.error.HTTPError(url, status, reason, resp_headers, None)
+        parsed_json = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(parsed_json, dict):
+            raise ValueError("Unexpected non-object JSON response")
+        return parsed_json
+
+    __call__ = request
+
+    def close(self) -> None:
+        for conn in self._conns.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._conns.clear()
+
+
 class BiliVipBigPointRunner:
     """Executes Bilibili VIP BigPoint daily sign-in, exp pack, and free tasks."""
+
+    __slots__ = ("_auth", "_pool", "_requester", "_sleep", "_view_delay", "_pace_delay", "_timeout")
 
     def __init__(
         self, auth: dict[str, str], *, requester: RequesterFn | None = None,
@@ -97,9 +194,15 @@ class BiliVipBigPointRunner:
         pace_delay: float = 1.5, timeout: float = 10.0,
     ) -> None:
         self._auth = {k: str(v).strip() for k, v in (auth or {}).items() if str(v).strip()}
-        self._requester = requester or _default_requester
+        self._timeout = float(timeout)
+        if requester is not None:
+            self._pool: _KeepAliveClient | None = None
+            self._requester: RequesterFn = requester
+        else:
+            self._pool = _KeepAliveClient(timeout=self._timeout)
+            self._requester = self._pool
         self._sleep = sleep_fn or time.sleep
-        self._view_delay, self._pace_delay, self._timeout = float(view_delay), float(pace_delay), float(timeout)
+        self._view_delay, self._pace_delay = float(view_delay), float(pace_delay)
 
     def _base_params(self) -> dict[str, str]:
         now = time.time()
@@ -257,3 +360,6 @@ class BiliVipBigPointRunner:
             res["points_gained"] = res["points_after"] - res["points_before"]
             res["error"] = _redact(f"{type(exc).__name__}: {exc}", self._auth)
             return res
+        finally:
+            if self._pool is not None:
+                self._pool.close()
